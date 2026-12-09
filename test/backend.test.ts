@@ -32,16 +32,23 @@ test('validator never throws on malformed payloads', async () => {
 });
 
 test('Rovo actions return structured results instead of throwing', async () => {
-  const impact = await backend.actionAnalyzeImpact({ issueKey: 'ECU-1' });
+  const deps = {
+    lookupIssue: async () => ({ status: 'found', key: 'ECU-1', summary: 'Empty ECN' }),
+    searchEcnIssues: async () => [],
+    propertyGet: async () => ({ status: 'missing' }),
+    kvsGet: async () => ({ status: 'missing' }),
+  };
+  const impact = await backend.actionAnalyzeImpact({ issueKey: 'ECU-1' }, deps);
   assert.equal(impact.hasChangeData, false);
-  assert.deepEqual(impact.findings, []);
+  // Null, never [] — empty arrays rendered as "0 findings" (round 4).
+  assert.equal(impact.findings, null);
   assert.match(impact.note, /No component changes/);
 
-  const compliance = await backend.actionVerifyCompliance({ issueKey: 'ECU-1' });
+  const compliance = await backend.actionVerifyCompliance({ issueKey: 'ECU-1' }, deps);
   assert.equal(compliance.releaseReady, false);
   assert.ok(Array.isArray(compliance.checklist) && compliance.checklist.length > 0);
 
-  const tasks = await backend.actionGenerateTasks({ issueKey: 'ECU-1' });
+  const tasks = await backend.actionGenerateTasks({ issueKey: 'ECU-1' }, deps);
   assert.deepEqual(tasks.created, []);
   assert.match(tasks.note, /No component changes/);
 
@@ -55,13 +62,22 @@ test('Rovo actions return structured results instead of throwing', async () => {
 // panel showed 100/100. Actions must now resolve the key against the
 // invocation site first, and a no-data issue must not carry a 0 score.
 test('no-data Rovo analysis carries no score instead of 0/100', async () => {
-  const impact = await backend.actionAnalyzeImpact({ issueKey: 'ECU-1' });
+  // Inject a found lookup + empty storage: outside the Forge runtime
+  // the real lookup is unavailable, which now (round 4) correctly
+  // yields the unverified no-score branch instead of a no-data score.
+  const deps = {
+    lookupIssue: async () => ({ status: 'found', key: 'ECU-1', summary: 'Empty ECN' }),
+    searchEcnIssues: async () => [],
+    propertyGet: async () => ({ status: 'missing' }),
+    kvsGet: async () => ({ status: 'missing' }),
+  };
+  const impact = await backend.actionAnalyzeImpact({ issueKey: 'ECU-1' }, deps);
   assert.equal(impact.hasChangeData, false);
   assert.equal(impact.riskScore, null);
   assert.equal(impact.overallRisk, 'unknown');
   assert.match(impact.note, /Do NOT report this as 0\/100/);
 
-  const compliance = await backend.actionVerifyCompliance({ issueKey: 'ECU-1' });
+  const compliance = await backend.actionVerifyCompliance({ issueKey: 'ECU-1' }, deps);
   assert.equal(compliance.hasChangeData, false);
   assert.match(compliance.note, /Do NOT report this as 0\/100/);
 });
@@ -98,16 +114,66 @@ test('resolveActionIssue canonicalises the key returned by this site', async () 
   assert.equal(resolved.lookupStatus, 'found');
 });
 
-test('resolveActionIssue degrades to the requested key when Jira lookup is unavailable', async () => {
+test('resolveActionIssue never scores an unverified key (lookup and probe both unavailable)', async () => {
+  // Round-4 regression: this path used to degrade into scoring a
+  // default empty ECN, rendered by the agent as "Risk Score of 0"
+  // for XXX-999. Unverified must return the hard no-score shape.
   const resolved = await backend.resolveActionIssue('ecu-9', {
     siteCloudId: null,
     lookupIssue: async () => ({ status: 'unavailable', error: 'no runtime' }),
     searchIssueByKey: async () => ({ status: 'unavailable' }),
-    searchEcnIssues: async () => null,
+    searchEcnIssues: async () => [
+      { key: 'ECU-3', summary: 'ECU-102: Switch CAN transceiver', hasChangeData: true },
+    ],
   });
-  assert.equal(resolved.issueKey, 'ECU-9');
-  assert.equal(resolved.lookupStatus, 'unavailable');
-  assert.match(resolved.lookupWarning, /Could not verify/);
+  assert.equal(resolved.status, 'unverified');
+  assert.equal(resolved.issueKey, undefined);
+  assert.equal(resolved.riskScore, null);
+  assert.equal(resolved.scoreAvailable, false);
+  assert.equal(resolved.findings, null);
+  assert.equal(resolved.affectedAssemblies, null);
+  assert.equal(resolved.suggestedIssueKey, 'ECU-3');
+  assert.equal(resolved.diagnostics.branch, 'unverified-no-score');
+  assert.equal(resolved.diagnostics.lookupError, 'no runtime');
+  assert.match(resolved.instruction, /NO risk score/);
+});
+
+test('analyze on an unverified key returns no score and no empty arrays', async () => {
+  const result = await backend.actionAnalyzeImpact(
+    { issueKey: 'XXX-999' },
+    {
+      siteCloudId: 'demo-cloud',
+      lookupIssue: async () => ({ status: 'unavailable', error: 'boom' }),
+      searchIssueByKey: async () => ({ status: 'unavailable' }),
+      searchEcnIssues: async () => [
+        { key: 'ECU-3', summary: 'ECU-102: Switch CAN transceiver', hasChangeData: true },
+      ],
+    },
+  );
+  assert.equal(result.status, 'unverified');
+  assert.equal(result.riskScore, null);
+  assert.equal(result.findings, null);
+  assert.equal(result.affectedDomains, null);
+  assert.equal(result.suggestedIssueKey, 'ECU-3');
+});
+
+test('analyze no-data payload uses null, never empty arrays', async () => {
+  const result = await backend.actionAnalyzeImpact(
+    { issueKey: 'ECU-7' },
+    {
+      siteCloudId: 'demo-cloud',
+      lookupIssue: async () => ({ status: 'found', key: 'ECU-7', summary: 'Empty ECN' }),
+      searchEcnIssues: async () => [],
+      propertyGet: async () => ({ status: 'missing' }),
+      kvsGet: async () => ({ status: 'missing' }),
+    },
+  );
+  assert.equal(result.hasChangeData, false);
+  assert.equal(result.riskScore, null);
+  assert.equal(result.findings, null);
+  assert.equal(result.affectedAssemblies, null);
+  assert.equal(result.affectedDomains, null);
+  assert.equal(result.diagnostics.branch, 'no-data');
 });
 
 test('resolveActionIssue explains the empty-site case', async () => {

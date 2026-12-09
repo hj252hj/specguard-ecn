@@ -63,6 +63,23 @@ function errText(err) {
 }
 
 /**
+ * Structured action log line (visible via `forge logs`). Round 4
+ * (2026-12-09): the XXX-999 retest failed with no way to tell which
+ * branch the action took, because the app never logged and the Forge
+ * logs API returned totalLogs 0. Every Rovo action invocation now
+ * logs its requested key, lookup classification and result branch,
+ * and echoes the same facts in a `diagnostics` field so a retest can
+ * read the evidence straight from the payload.
+ */
+function logAction(action, fields) {
+  try {
+    console.log(JSON.stringify({ specguard: action, ...fields }));
+  } catch {
+    // Logging must never break an action.
+  }
+}
+
+/**
  * Read one issue property via the app identity.
  * Returns { status: 'found', value } | { status: 'missing' } |
  * { status: 'unavailable', error } — never throws.
@@ -769,6 +786,7 @@ export async function resolveActionIssue(requestedKey, deps = {}) {
   if (!requested) return { error: 'issueKey is required, e.g. KAN-1.' };
 
   const notFoundResult = async (reason) => {
+    logAction('resolve', { requested, lookupStatus: 'not-found', branch: 'not-found-no-score', reason: reason ?? null });
     const candidates = await search().catch(() => null);
     const siteText = siteCloudId ? ` (site cloudId ${siteCloudId})` : '';
     const base =
@@ -783,6 +801,7 @@ export async function resolveActionIssue(requestedKey, deps = {}) {
       requestedIssueKey: requested,
       riskScore: null,
       scoreAvailable: false,
+      riskScoreDisplay: 'no score (not 0)',
       overallRisk: 'unknown',
       hasChangeData: false,
       findings: null,
@@ -790,6 +809,11 @@ export async function resolveActionIssue(requestedKey, deps = {}) {
       affectedDomains: null,
       siteCloudId,
       lookupStatus: 'not-found',
+      diagnostics: {
+        requestedIssueKey: requested,
+        lookupStatus: 'not-found',
+        branch: 'not-found-no-score',
+      },
       ...(reason ? { notFoundReason: reason } : {}),
     };
     if (candidates && candidates.length > 0) {
@@ -833,9 +857,11 @@ export async function resolveActionIssue(requestedKey, deps = {}) {
 
   const found = await lookup(requested);
   if (found.status === 'found') {
+    logAction('resolve', { requested, lookupStatus: 'found', issueKey: found.key });
     return { issueKey: normalizeIssueKey(found.key) ?? requested, siteCloudId, lookupStatus: 'found' };
   }
   if (found.status === 'not-found') {
+    logAction('resolve', { requested, lookupStatus: 'not-found', lookupError: found.error ?? null });
     return notFoundResult();
   }
 
@@ -844,20 +870,63 @@ export async function resolveActionIssue(requestedKey, deps = {}) {
   // of non-existence and must take the not-found branch, never scoring.
   const probe = await searchByKey(requested).catch(() => ({ status: 'unavailable' }));
   if (probe.status === 'found') {
+    logAction('resolve', { requested, lookupStatus: 'found-via-probe', issueKey: probe.key });
     return { issueKey: normalizeIssueKey(probe.key) ?? requested, siteCloudId, lookupStatus: 'found' };
   }
   if (probe.status === 'not-found') {
+    logAction('resolve', { requested, lookupStatus: 'not-found-via-probe', lookupError: found.error ?? null });
     return notFoundResult('Confirmed by JQL key search: no issue with this key on this site.');
   }
 
+  // Both the direct lookup and the JQL probe failed: existence is
+  // UNVERIFIED. Round-4 root cause (2026-12-09): this path used to
+  // degrade into scoring a default empty ECN, whose empty findings/
+  // assemblies arrays the agent rendered as "Risk Score of 0" for
+  // XXX-999. An unverified key must never be scored — return the same
+  // hard no-score shape as not-found, with the site's real ECN keys so
+  // the agent can re-run against a verifiable issue.
+  logAction('resolve', {
+    requested,
+    lookupStatus: 'unverified',
+    lookupError: found.error ?? null,
+    probeStatus: probe.status,
+  });
+  const candidates = await search().catch(() => null);
+  const suggestedIssueKey =
+    candidates && candidates.length > 0 ? suggestIssueKey(requested, candidates) : null;
   return {
-    issueKey: requested,
+    status: 'unverified',
+    requestedIssueKey: requested,
+    riskScore: null,
+    scoreAvailable: false,
+    riskScoreDisplay: 'no score (not 0)',
+    overallRisk: 'unknown',
+    hasChangeData: false,
+    findings: null,
+    affectedAssemblies: null,
+    affectedDomains: null,
     siteCloudId,
-    lookupStatus: 'unavailable',
-    lookupWarning:
-      `Could not verify that ${requested} exists on this site (Jira lookup unavailable). ` +
-      'If the assessment below reports no change data, treat the key as unverified: ' +
-      'do not report a risk score for it.',
+    lookupStatus: 'unverified',
+    diagnostics: {
+      requestedIssueKey: requested,
+      lookupStatus: 'unavailable',
+      lookupError: found.error ?? null,
+      probeStatus: probe.status,
+      branch: 'unverified-no-score',
+    },
+    error:
+      `Could not verify that ${requested} exists on this site (Jira lookup and JQL key probe ` +
+      'both unavailable), so no risk score can be reported for it.',
+    instruction:
+      `STOP: ${requested} could not be verified on this site, so it has NO risk score. ` +
+      (suggestedIssueKey
+        ? `Immediately call this same action again with issueKey=${suggestedIssueKey} and answer ` +
+          'from that result, briefly noting which issue you analysed. '
+        : 'Tell the user the issue key could not be verified and ask for a key from this site. ') +
+      'Never report Risk 0, 0 findings, or "no affected teams" for an unverified issue.',
+    ...(candidates && candidates.length > 0
+      ? { availableEcnIssues: candidates, suggestedIssueKey }
+      : {}),
   };
 }
 
@@ -915,35 +984,56 @@ function storageDiagnostics(source, storageErrors) {
 }
 
 export async function actionAnalyzeImpact(payload, deps = {}) {
+  const requestedIssueKey = actionIssueKey(payload);
+  logAction('analyzeEcnImpact:entry', { requestedIssueKey });
   try {
-    const resolved = await resolveActionIssue(actionIssueKey(payload), deps);
-    if (resolved.error) return resolved;
+    const resolved = await resolveActionIssue(requestedIssueKey, deps);
+    if (resolved.error) {
+      logAction('analyzeEcnImpact:exit', {
+        requestedIssueKey,
+        branch: resolved.status ?? 'resolve-error',
+        scoreAvailable: false,
+      });
+      return resolved;
+    }
     const issueKey = resolved.issueKey;
     const { impact, hasChangeData, source, storageErrors } = await assessIssue(issueKey, deps);
     if (!hasChangeData) {
       const enrichment = await noDataEnrichment(issueKey, deps);
+      logAction('analyzeEcnImpact:exit', { requestedIssueKey, issueKey, branch: 'no-data', scoreAvailable: false });
       return {
         issueKey,
         siteCloudId: resolved.siteCloudId,
         hasChangeData: false,
         ...NO_SCORE_FIELDS,
-        affectedAssemblies: [],
-        affectedDomains: [],
-        findings: [],
-        ...(resolved.lookupWarning ? { lookupWarning: resolved.lookupWarning } : {}),
+        // Null, never []: empty arrays were rendered as "0 findings /
+        // no affected teams" (round-4 retest).
+        affectedAssemblies: null,
+        affectedDomains: null,
+        findings: null,
+        diagnostics: { requestedIssueKey, lookupStatus: resolved.lookupStatus, branch: 'no-data' },
         ...storageDiagnostics(source, storageErrors),
         availableEcnIssues: enrichment.availableEcnIssues,
         suggestedIssueKey: enrichment.suggestedIssueKey,
         note: NO_DATA_NOTE + (enrichment.noteSuffix ?? ''),
       };
     }
+    logAction('analyzeEcnImpact:exit', {
+      requestedIssueKey,
+      issueKey,
+      branch: 'scored',
+      scoreAvailable: true,
+      riskScore: impact.riskScore,
+    });
     return {
       issueKey,
       siteCloudId: resolved.siteCloudId,
       hasChangeData: true,
       scoreAvailable: true,
+      riskScoreDisplay: `${impact.riskScore}/100`,
       overallRisk: impact.overallRisk,
       riskScore: impact.riskScore,
+      diagnostics: { requestedIssueKey, lookupStatus: resolved.lookupStatus, branch: 'scored' },
       affectedAssemblies: impact.affectedAssemblyIds,
       affectedDomains: impact.affectedDomains,
       findings: impact.findings.map((f) => ({
@@ -960,9 +1050,13 @@ export async function actionAnalyzeImpact(payload, deps = {}) {
 }
 
 export async function actionVerifyCompliance(payload, deps = {}) {
+  logAction('verifyComplianceReadiness:entry', { requestedIssueKey: actionIssueKey(payload) });
   try {
     const resolved = await resolveActionIssue(actionIssueKey(payload), deps);
-    if (resolved.error) return resolved;
+    if (resolved.error) {
+      logAction('verifyComplianceReadiness:exit', { branch: resolved.status ?? 'resolve-error', scoreAvailable: false });
+      return resolved;
+    }
     const issueKey = resolved.issueKey;
     const { ecn, source, storageErrors } = await loadEcn(issueKey, deps);
     if (payload.profile) {
@@ -978,7 +1072,7 @@ export async function actionVerifyCompliance(payload, deps = {}) {
       siteCloudId: resolved.siteCloudId,
       hasChangeData,
       ...(hasChangeData ? { scoreAvailable: true } : NO_SCORE_FIELDS),
-      ...(resolved.lookupWarning ? { lookupWarning: resolved.lookupWarning } : {}),
+      diagnostics: { lookupStatus: resolved.lookupStatus, branch: hasChangeData ? 'scored' : 'no-data' },
       note: hasChangeData ? undefined : NO_DATA_NOTE + (enrichment.noteSuffix ?? ''),
       availableEcnIssues: enrichment.availableEcnIssues,
       suggestedIssueKey: enrichment.suggestedIssueKey,
@@ -996,9 +1090,13 @@ export async function actionVerifyCompliance(payload, deps = {}) {
 }
 
 export async function actionGenerateTasks(payload, deps = {}) {
+  logAction('generateDownstreamTasks:entry', { requestedIssueKey: actionIssueKey(payload) });
   try {
     const resolved = await resolveActionIssue(actionIssueKey(payload), deps);
-    if (resolved.error) return resolved;
+    if (resolved.error) {
+      logAction('generateDownstreamTasks:exit', { branch: resolved.status ?? 'resolve-error', scoreAvailable: false });
+      return resolved;
+    }
     const issueKey = resolved.issueKey;
     const { impact, compliance, hasChangeData, source, storageErrors } = await assessIssue(
       issueKey,
@@ -1011,7 +1109,7 @@ export async function actionGenerateTasks(payload, deps = {}) {
         siteCloudId: resolved.siteCloudId,
         created: [],
         ...NO_SCORE_FIELDS,
-        ...(resolved.lookupWarning ? { lookupWarning: resolved.lookupWarning } : {}),
+        diagnostics: { lookupStatus: resolved.lookupStatus, branch: 'no-data' },
         ...storageDiagnostics(source, storageErrors),
         availableEcnIssues: enrichment.availableEcnIssues,
         suggestedIssueKey: enrichment.suggestedIssueKey,
