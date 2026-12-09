@@ -76,6 +76,37 @@ function finding(
 }
 
 /**
+ * Filter a raw change list down to entries the engine can safely evaluate:
+ * known component ids only, with object-shaped newAttrs. Malformed entries
+ * (stale storage, hand-edited data, partial writes) are dropped instead of
+ * crashing the assessment — callers surface the drop via `droppedIds`.
+ */
+export function sanitizeChanges(
+  model: BomModel,
+  changes: unknown,
+): { changes: ComponentChange[]; droppedIds: string[] } {
+  const known = new Set(model.components.map((c) => c.id));
+  const clean: ComponentChange[] = [];
+  const droppedIds: string[] = [];
+  if (!Array.isArray(changes)) return { changes: clean, droppedIds };
+  for (const raw of changes) {
+    const entry = raw as Partial<ComponentChange> | null;
+    const id = typeof entry?.componentId === 'string' ? entry.componentId : '';
+    if (!id || !known.has(id) || typeof entry?.newAttrs !== 'object' || entry.newAttrs === null) {
+      droppedIds.push(id || '(missing id)');
+      continue;
+    }
+    clean.push({
+      componentId: id,
+      newMpn: typeof entry.newMpn === 'string' ? entry.newMpn : undefined,
+      newAttrs: entry.newAttrs,
+      reason: typeof entry.reason === 'string' ? entry.reason : '',
+    });
+  }
+  return { changes: clean, droppedIds };
+}
+
+/**
  * Analyse the blast radius of a set of component changes.
  * Throws on unknown component ids so callers surface bad input early.
  */

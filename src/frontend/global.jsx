@@ -11,18 +11,30 @@ import ForgeReconciler, {
 import { invoke } from '@forge/bridge';
 
 function App() {
-  const [seeded, setSeeded] = useState(null);
+  const [seedResult, setSeedResult] = useState(null);
+  const [seedError, setSeedError] = useState(null);
   const [busy, setBusy] = useState(false);
 
   const seed = async () => {
     setBusy(true);
+    setSeedError(null);
+    setSeedResult(null);
     try {
       const result = await invoke('seedDemoIssues');
-      setSeeded(result.created);
+      if (result?.error) {
+        setSeedError(result.error);
+        return;
+      }
+      setSeedResult(result);
+    } catch (err) {
+      setSeedError(err instanceof Error ? err.message : String(err));
     } finally {
       setBusy(false);
     }
   };
+
+  const created = seedResult?.created ?? [];
+  const failures = seedResult?.failures ?? [];
 
   return (
     <Stack space="space.200">
@@ -46,10 +58,46 @@ function App() {
 
       <Inline space="space.100" alignBlock="center">
         <Button appearance="primary" isDisabled={busy} onClick={seed}>
-          Seed Automotive ECU Demo Data
+          {busy ? 'Seeding…' : 'Seed Automotive ECU Demo Data'}
         </Button>
-        {seeded && <Text>{`Created: ${seeded.join(', ')}`}</Text>}
+        {seedResult && created.length > 0 && (
+          <Text>{`Created in ${seedResult.projectKey}: ${created.join(', ')}`}</Text>
+        )}
       </Inline>
+
+      {seedError && (
+        <SectionMessage appearance="error" title="Seeding failed">
+          <Text>{seedError}</Text>
+          <Text>
+            No demo issues were created. Check that the target project exists and that you can
+            create Task issues in it, then try again.
+          </Text>
+        </SectionMessage>
+      )}
+
+      {seedResult && failures.length > 0 && (
+        <SectionMessage
+          appearance={created.length > 0 ? 'warning' : 'error'}
+          title={created.length > 0 ? 'Seeding partially failed' : 'Seeding failed'}
+        >
+          {failures.map((f, i) => (
+            <Text key={i}>{`${f.summary} — ${f.error}`}</Text>
+          ))}
+          <Text>
+            The seed creates Task issues in the current project (ECU by default). If Jira rejected
+            the issue type or project, create the project first or check your create-issue
+            permission, then seed again.
+          </Text>
+        </SectionMessage>
+      )}
+
+      {seedResult && created.length > 0 && failures.length === 0 && (
+        <SectionMessage appearance="success" title="Demo data seeded">
+          <Text>
+            {`Open ${created.join(' or ')} and expand the SpecGuard ECN panel to see the blast radius and the release gate.`}
+          </Text>
+        </SectionMessage>
+      )}
 
       <Heading size="medium">How the gate works</Heading>
       <Box padding="space.100">

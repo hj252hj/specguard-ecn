@@ -35,7 +35,10 @@ credits are billed to the installing site, keeping the developer bill $0.
 
 1. Install the app into a Jira site using the installation link.
 2. Open **Apps → SpecGuard ECN Console** and click
-   **Seed Automotive ECU Demo Data**.
+   **Seed Automotive ECU Demo Data**. The seed creates two Task issues in
+   the current project (project key `ECU` by default) and reports success
+   or the exact Jira error inline — make sure that project exists and you
+   can create issues in it.
 3. Open the seeded CAN transceiver ECN issue and expand the
    **SpecGuard ECN** panel: the release gate is BLOCKED with critical
    findings. Try transitioning the issue to Approved — the workflow
@@ -46,11 +49,23 @@ credits are billed to the installing site, keeping the developer bill $0.
    and watch the gate state update. The LDO second-source demo shows a
    change that passes with layout actions only.
 
+### Attaching the release-gate validator
+
+Add **SpecGuard manufacturing release gate** to the release transition
+(e.g. → Done / Approved for Manufacturing) in the workflow editor.
+Forge workflow validators are only exposed in **company-managed**
+(classic) projects — the team-managed workflow editor does not list
+custom validators, which is a Forge platform limitation. Use a
+company-managed project to evaluate the hard gate; the panel and Rovo
+actions work in any project type. Issues without recorded component
+changes are blocked with an explicit "no change data" message rather
+than passing silently.
+
 ## Development
 
 ```bash
-npm test            # engine unit tests (node --test)
 npm run build:engine
+npm test            # engine + backend smoke tests (node --test)
 forge deploy        # build + deploy to development
 forge install --demo-site
 forge tunnel

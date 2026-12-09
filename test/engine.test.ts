@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { analyzeImpact, applyChange } from '../src/engine/bom-graph.ts';
+import { analyzeImpact, applyChange, sanitizeChanges } from '../src/engine/bom-graph.ts';
 import { evaluateCompliance } from '../src/engine/compliance.ts';
 import { generateDownstreamTasks } from '../src/engine/tasks.ts';
 import { DEMO_BOM, DEMO_CHANGE_CAN_SWAP, DEMO_CHANGE_LDO_SECOND_SOURCE } from '../src/engine/seed-data.ts';
@@ -121,4 +121,51 @@ test('risk score is capped at 100', () => {
     { componentId: 'u1-mcu', newAttrs: { logicVoltage: 1.8, packageCode: 'BGA-100' }, reason: 'y' },
   ]);
   assert.equal(impact.riskScore, 100);
+});
+
+// Regression: an issue with no seeded component data (e.g. manually created)
+// must produce an explicit, well-formed assessment — never throw.
+test('no-data issue: full assessment path returns explicit empty result', () => {
+  const { changes, droppedIds } = sanitizeChanges(DEMO_BOM, undefined);
+  assert.deepEqual(changes, []);
+  assert.deepEqual(droppedIds, []);
+
+  const impact = analyzeImpact(DEMO_BOM, changes);
+  assert.deepEqual(impact.findings, []);
+  assert.equal(impact.riskScore, 0);
+  assert.equal(impact.overallRisk, 'minor');
+
+  const compliance = evaluateCompliance(DEMO_BOM, changes, 'automotive');
+  assert.equal(compliance.releaseReady, false); // baseline gaps + manual items
+  assert.ok(compliance.items.length > 0);
+
+  const tasks = generateDownstreamTasks(impact, compliance);
+  assert.ok(Array.isArray(tasks));
+});
+
+test('sanitizeChanges drops unknown ids and malformed entries, keeps valid ones', () => {
+  const raw = [
+    { componentId: 'u2-can', newAttrs: { logicVoltage: 1.8 }, reason: 'swap' },
+    { componentId: 'ghost-part', newAttrs: {}, reason: 'stale storage' },
+    { componentId: 'u3-ldo', newAttrs: null, reason: 'broken write' },
+    { newAttrs: {}, reason: 'no id' },
+    'not-an-object',
+    null,
+  ];
+  const { changes, droppedIds } = sanitizeChanges(DEMO_BOM, raw);
+  assert.equal(changes.length, 1);
+  assert.equal(changes[0].componentId, 'u2-can');
+  assert.deepEqual(droppedIds, ['ghost-part', 'u3-ldo', '(missing id)', '(missing id)', '(missing id)']);
+
+  // Sanitized output is always safe to feed into the engine.
+  const impact = analyzeImpact(DEMO_BOM, changes);
+  assert.ok(impact.findings.some((f) => f.id === 'logic-voltage:u2-can'));
+});
+
+test('sanitizeChanges tolerates non-array storage values', () => {
+  for (const raw of [undefined, null, 42, 'changes', { componentId: 'u2-can' }]) {
+    const { changes, droppedIds } = sanitizeChanges(DEMO_BOM, raw);
+    assert.deepEqual(changes, []);
+    assert.deepEqual(droppedIds, []);
+  }
 });

@@ -18,9 +18,23 @@ const STATUS_APPEARANCE = { pass: 'success', fail: 'removed', manual: 'inprogres
 
 function App() {
   const [data, setData] = useState(null);
+  const [loadError, setLoadError] = useState(null);
+  const [actionError, setActionError] = useState(null);
   const [busy, setBusy] = useState(false);
 
-  const load = async () => setData(await invoke('getAssessment'));
+  const load = async () => {
+    setLoadError(null);
+    try {
+      const result = await invoke('getAssessment');
+      if (result?.error) {
+        setLoadError(result.error);
+        return;
+      }
+      setData(result);
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : String(err));
+    }
+  };
 
   useEffect(() => {
     load();
@@ -28,18 +42,43 @@ function App() {
 
   const act = async (fn) => {
     setBusy(true);
+    setActionError(null);
     try {
       const result = await fn();
+      if (result?.error) {
+        setActionError(result.error);
+        return;
+      }
       setData((prev) => ({ ...prev, ...result }));
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
     } finally {
       setBusy(false);
     }
   };
 
+  if (loadError) {
+    return (
+      <Stack space="space.200">
+        <SectionMessage appearance="error" title="SpecGuard assessment failed to load">
+          <Text>{loadError}</Text>
+          <Text>
+            The release gate stays closed while the panel cannot load. Retry, and if the error
+            persists, check the app logs (forge logs) for this issue.
+          </Text>
+        </SectionMessage>
+        <Button appearance="primary" onClick={load}>
+          Retry
+        </Button>
+      </Stack>
+    );
+  }
+
   if (!data) return <Text>Loading SpecGuard assessment…</Text>;
 
   const { impact, compliance, ecn } = data;
-  const blocked = !compliance.releaseReady || impact.findings.some((f) => f.level === 'critical');
+  const hasChangeData = data.hasChangeData ?? (ecn.changes?.length ?? 0) > 0;
+  const blocked = !hasChangeData || !compliance.releaseReady || impact.findings.some((f) => f.level === 'critical');
 
   return (
     <Stack space="space.200">
@@ -54,7 +93,32 @@ function App() {
         </Lozenge>
       </Inline>
 
-      {blocked && (
+      {actionError && (
+        <SectionMessage appearance="error" title="Action failed">
+          <Text>{actionError}</Text>
+        </SectionMessage>
+      )}
+
+      {!hasChangeData && (
+        <SectionMessage appearance="information" title="No change data on this issue yet">
+          <Text>
+            This issue has no recorded component changes, so there is no blast radius to evaluate
+            and the release gate stays blocked. Apply one of the demo changes below (or record the
+            real ECN change) to run the analysis. The compliance checklist still evaluates the
+            baseline BOM.
+          </Text>
+        </SectionMessage>
+      )}
+
+      {(data.droppedChangeIds ?? []).length > 0 && (
+        <SectionMessage appearance="warning" title="Some stored changes were ignored">
+          <Text>
+            {`Change entries for unknown components were dropped during evaluation: ${data.droppedChangeIds.join(', ')}. Re-record those changes against the current BOM.`}
+          </Text>
+        </SectionMessage>
+      )}
+
+      {blocked && hasChangeData && (
         <SectionMessage appearance="error" title="Release is blocked">
           <Text>
             Critical findings or open compliance items must be resolved before this ECN can move
