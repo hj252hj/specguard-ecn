@@ -102,10 +102,12 @@ test('resolveActionIssue degrades to the requested key when Jira lookup is unava
   const resolved = await backend.resolveActionIssue('ecu-9', {
     siteCloudId: null,
     lookupIssue: async () => ({ status: 'unavailable', error: 'no runtime' }),
+    searchIssueByKey: async () => ({ status: 'unavailable' }),
     searchEcnIssues: async () => null,
   });
   assert.equal(resolved.issueKey, 'ECU-9');
   assert.equal(resolved.lookupStatus, 'unavailable');
+  assert.match(resolved.lookupWarning, /Could not verify/);
 });
 
 test('resolveActionIssue explains the empty-site case', async () => {
@@ -288,4 +290,119 @@ test('agent analysis of a seeded issue returns the panel numbers', async () => {
   assert.equal(impact.overallRisk, 'critical');
   assert.equal(impact.findings.filter((f) => f.level === 'critical').length, 4);
   assert.equal(impact.dataSource, 'issue-property');
+});
+
+// Regression guards for the 2026-12-09 round-3 retest: ECU-3 analysed
+// correctly (Risk 100/100), but asking about the nonexistent XXX-999
+// returned "Risk Score 0, no affected teams" — a nonexistent issue was
+// scored/rendered as safe instead of taking the not-found branch and
+// auto-retrying with the suggested key.
+
+test('classifyJiraIssueLookup treats 400/throw not-found signals as not-found', () => {
+  assert.equal(backend.classifyJiraIssueLookup(404, ''), 'not-found');
+  assert.equal(
+    backend.classifyJiraIssueLookup(400, 'Issue does not exist or you do not have permission to see it.'),
+    'not-found',
+  );
+  assert.equal(backend.classifyJiraIssueLookup(null, 'Request failed with status 404'), 'not-found');
+  assert.equal(backend.classifyJiraIssueLookup(500, 'Internal server error'), 'unavailable');
+  assert.equal(backend.classifyJiraIssueLookup(null, 'socket hang up'), 'unavailable');
+});
+
+const notFoundCandidates = [
+  { key: 'ECU-3', summary: 'ECU-102: Switch CAN transceiver', hasChangeData: true },
+  { key: 'ECU-4', summary: 'ECU-103: Qualify second-source LDO', hasChangeData: true },
+];
+
+test('nonexistent key returns an explicit not-found payload that cannot render as 0', async () => {
+  const resolved = await backend.resolveActionIssue('XXX-999', {
+    siteCloudId: 'demo-cloud-id',
+    lookupIssue: async () => ({ status: 'not-found' }),
+    searchEcnIssues: async () => notFoundCandidates,
+  });
+  assert.equal(resolved.status, 'not-found');
+  assert.equal(resolved.issueKey, undefined);
+  assert.equal(resolved.riskScore, null);
+  assert.equal(resolved.scoreAvailable, false);
+  assert.equal(resolved.overallRisk, 'unknown');
+  assert.equal(resolved.findings, null);
+  assert.equal(resolved.affectedDomains, null);
+  assert.match(resolved.error, /XXX-999 does not exist on this Jira site/);
+  assert.equal(resolved.suggestedIssueKey, 'ECU-3');
+  assert.match(resolved.instruction, /NO risk score/);
+  assert.match(resolved.instruction, /Never report Risk 0/);
+  assert.match(resolved.instruction, /issueKey=ECU-3/);
+});
+
+test('lookup unavailable falls back to the JQL key probe before scoring', async () => {
+  const probed = await backend.resolveActionIssue('XXX-999', {
+    siteCloudId: 'demo-cloud-id',
+    lookupIssue: async () => ({ status: 'unavailable', error: 'boom' }),
+    searchIssueByKey: async () => ({ status: 'not-found' }),
+    searchEcnIssues: async () => notFoundCandidates,
+  });
+  assert.equal(probed.status, 'not-found');
+  assert.equal(probed.riskScore, null);
+  assert.match(probed.notFoundReason, /JQL key search/);
+
+  const foundViaProbe = await backend.resolveActionIssue('ecu-3', {
+    siteCloudId: 'demo-cloud-id',
+    lookupIssue: async () => ({ status: 'unavailable', error: 'boom' }),
+    searchIssueByKey: async () => ({ status: 'found', key: 'ECU-3', summary: 'ECU-102' }),
+    searchEcnIssues: async () => {
+      throw new Error('candidate search must not run when the probe finds the issue');
+    },
+  });
+  assert.equal(foundViaProbe.issueKey, 'ECU-3');
+  assert.equal(foundViaProbe.lookupStatus, 'found');
+});
+
+test('malformed keys take the not-found branch without a Jira lookup', async () => {
+  const resolved = await backend.resolveActionIssue('not a key', {
+    siteCloudId: 'demo-cloud-id',
+    lookupIssue: async () => {
+      throw new Error('lookup must not run for a malformed key');
+    },
+    searchEcnIssues: async () => notFoundCandidates,
+  });
+  assert.equal(resolved.status, 'not-found');
+  assert.equal(resolved.riskScore, null);
+  assert.match(resolved.notFoundReason, /not a well-formed Jira issue key/);
+});
+
+test('analyze action on a nonexistent key never scores and points at the retry key', async () => {
+  const impact = await backend.actionAnalyzeImpact(
+    { issueKey: 'XXX-999' },
+    {
+      siteCloudId: 'demo-cloud-id',
+      lookupIssue: async () => ({ status: 'not-found' }),
+      searchEcnIssues: async () => notFoundCandidates,
+    },
+  );
+  assert.equal(impact.status, 'not-found');
+  assert.equal(impact.riskScore, null);
+  assert.equal(impact.scoreAvailable, false);
+  assert.equal(impact.findings, null);
+  assert.equal(impact.suggestedIssueKey, 'ECU-3');
+  assert.match(impact.error, /does not exist/);
+});
+
+test('no-data payloads state three ways that no score exists', async () => {
+  const store = memoryStorage();
+  const deps = {
+    ...store,
+    siteCloudId: 'demo-cloud-id',
+    lookupIssue: async () => ({ status: 'found', key: 'ECU-9', summary: 'empty' }),
+    searchEcnIssues: async () => [],
+  };
+  const impact = await backend.actionAnalyzeImpact({ issueKey: 'ECU-9' }, deps);
+  assert.equal(impact.riskScore, null);
+  assert.equal(impact.scoreAvailable, false);
+  assert.equal(impact.riskScoreDisplay, 'no score (not 0)');
+  assert.match(impact.instruction, /never convert null\/unknown into 0/);
+
+  const compliance = await backend.actionVerifyCompliance({ issueKey: 'ECU-9' }, deps);
+  assert.equal(compliance.riskScore, null);
+  assert.equal(compliance.scoreAvailable, false);
+  assert.equal(compliance.releaseReady, false);
 });

@@ -580,11 +580,33 @@ function currentSiteCloudId() {
 }
 
 /**
+ * Classify a failed Jira issue lookup. Jira does not reliably answer
+ * 404 for a nonexistent key: depending on the project/key shape it can
+ * answer 400 with an errorMessages body, and the Forge request layer
+ * can surface HTTP failures as thrown errors. Any of those signals
+ * means "this key does not exist here" — treating them as a generic
+ * lookup failure used to degrade into scoring a default empty ECN,
+ * which the agent then rendered as Risk 0 (2026-12-09 round-3 retest:
+ * XXX-999 came back as Risk 0 / no teams instead of not-found).
+ */
+export function classifyJiraIssueLookup(status, errorText) {
+  if (status === 404) return 'not-found';
+  const text = String(errorText ?? '');
+  if (
+    /does not exist|not found|no such issue|invalid issue|issue key.*(invalid|not)|404/i.test(text)
+  ) {
+    return 'not-found';
+  }
+  return 'unavailable';
+}
+
+/**
  * Look an issue up on the invocation site.
  * Returns { status: 'found', key, summary } with the site's canonical key,
  * { status: 'not-found' } when Jira says the key does not exist here, or
  * { status: 'unavailable' } when the lookup itself could not run (outside
- * the Forge runtime, network fault) so callers can degrade gracefully.
+ * the Forge runtime, network fault) so callers can try the search probe
+ * before degrading.
  */
 async function jiraLookupIssue(issueKey) {
   try {
@@ -592,15 +614,54 @@ async function jiraLookupIssue(issueKey) {
       route`/rest/api/3/issue/${issueKey}?fields=summary,labels`,
       { headers: { Accept: 'application/json' } },
     );
-    if (res.status === 404) return { status: 'not-found' };
     const body = await res.json().catch(() => null);
     if (res.ok && body?.key) {
       return { status: 'found', key: body.key, summary: body.fields?.summary ?? '' };
     }
-    return { status: 'unavailable', error: jiraErrorText(body) };
+    const error = jiraErrorText(body);
+    return { status: classifyJiraIssueLookup(res.status, error), error };
   } catch (err) {
-    return { status: 'unavailable', error: err instanceof Error ? err.message : String(err) };
+    const error = errText(err);
+    return { status: classifyJiraIssueLookup(null, error), error };
   }
+}
+
+/**
+ * Secondary existence probe via JQL key search, used when the direct
+ * issue GET is unavailable. An empty result set is positive evidence
+ * the key does not exist on this site (search only returns issues the
+ * app identity can see, which is exactly the set the actions may act
+ * on); a JQL/transport failure stays 'unavailable'.
+ */
+async function jiraSearchIssueByKey(issueKey) {
+  const jql = `key = "${issueKey}"`;
+  const attempts = [
+    () =>
+      api.asApp().requestJira(route`/rest/api/3/search/jql`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify({ jql, fields: ['summary'], maxResults: 1 }),
+      }),
+    () =>
+      api.asApp().requestJira(route`/rest/api/3/search?jql=${jql}&fields=summary&maxResults=1`, {
+        headers: { Accept: 'application/json' },
+      }),
+  ];
+  for (const attempt of attempts) {
+    try {
+      const res = await attempt();
+      const body = await res.json().catch(() => null);
+      if (res.ok && Array.isArray(body?.issues)) {
+        const hit = body.issues.find((issue) => normalizeIssueKey(issue?.key) === issueKey);
+        return hit
+          ? { status: 'found', key: hit.key, summary: hit.fields?.summary ?? '' }
+          : { status: 'not-found' };
+      }
+    } catch {
+      // Try the next search shape; unavailable below means "probe failed".
+    }
+  }
+  return { status: 'unavailable' };
 }
 
 /**
@@ -701,47 +762,102 @@ export function suggestIssueKey(requested, candidates) {
 export async function resolveActionIssue(requestedKey, deps = {}) {
   const lookup = deps.lookupIssue ?? jiraLookupIssue;
   const search = deps.searchEcnIssues ?? jiraSearchEcnIssues;
+  const searchByKey = deps.searchIssueByKey ?? jiraSearchIssueByKey;
   const siteCloudId = deps.siteCloudId ?? currentSiteCloudId();
 
   const requested = normalizeIssueKey(requestedKey);
   if (!requested) return { error: 'issueKey is required, e.g. KAN-1.' };
 
+  const notFoundResult = async (reason) => {
+    const candidates = await search().catch(() => null);
+    const siteText = siteCloudId ? ` (site cloudId ${siteCloudId})` : '';
+    const base =
+      `Issue ${requested} does not exist on this Jira site${siteText}. ` +
+      'Issue keys are site-specific — do not reuse keys from summaries, demo text or another site.';
+    // Explicit, un-renderable-as-zero shape: a nonexistent issue has no
+    // score, no findings and no teams. Returning bare { error } let the
+    // agent fill the gaps with Risk 0 (round-3 retest), so every numeric
+    // slot is null and the retry instruction travels with the result.
+    const shell = {
+      status: 'not-found',
+      requestedIssueKey: requested,
+      riskScore: null,
+      scoreAvailable: false,
+      overallRisk: 'unknown',
+      hasChangeData: false,
+      findings: null,
+      affectedAssemblies: null,
+      affectedDomains: null,
+      siteCloudId,
+      lookupStatus: 'not-found',
+      ...(reason ? { notFoundReason: reason } : {}),
+    };
+    if (candidates && candidates.length > 0) {
+      const suggestedIssueKey = suggestIssueKey(requested, candidates);
+      return {
+        ...shell,
+        error:
+          base +
+          ' SpecGuard ECN issues on this site: ' +
+          candidates.map((c) => `${c.key} (${c.summary})`).join('; ') +
+          `. Call this action again immediately with suggestedIssueKey ${suggestedIssueKey} ` +
+          '(or the listed issue whose summary best matches the user\u2019s request) and answer ' +
+          'from that result — do not ask the user to confirm the switch.',
+        instruction:
+          `STOP: ${requested} does not exist on this site, so it has NO risk score. ` +
+          `Immediately call this same action again with issueKey=${suggestedIssueKey} and answer ` +
+          'from that result, briefly noting which issue you analysed. Never report Risk 0, ' +
+          '0 findings, or "no affected teams" for a nonexistent issue.',
+        availableEcnIssues: candidates,
+        suggestedIssueKey,
+      };
+    }
+    return {
+      ...shell,
+      error:
+        base +
+        ' No SpecGuard ECN issues were found on this site either; seed demo data from the ' +
+        'SpecGuard ECN Console first, then call again with the seeded issue key.',
+      instruction:
+        `STOP: ${requested} does not exist on this site, so it has NO risk score. ` +
+        'Tell the user no SpecGuard ECN issues exist on this site yet and demo data must be ' +
+        'seeded from the SpecGuard ECN Console first. Never report Risk 0 for a nonexistent issue.',
+    };
+  };
+
+  // A malformed key can never exist on any site; skip the Jira round
+  // trip and go straight to not-found with the site's real keys.
+  if (!/^[A-Z][A-Z0-9_]*-\d+$/.test(requested)) {
+    return notFoundResult(`"${requested}" is not a well-formed Jira issue key (expected e.g. ECU-3).`);
+  }
+
   const found = await lookup(requested);
   if (found.status === 'found') {
     return { issueKey: normalizeIssueKey(found.key) ?? requested, siteCloudId, lookupStatus: 'found' };
   }
-  if (found.status === 'unavailable') {
-    return { issueKey: requested, siteCloudId, lookupStatus: 'unavailable' };
+  if (found.status === 'not-found') {
+    return notFoundResult();
   }
 
-  const candidates = await search().catch(() => null);
-  const siteText = siteCloudId ? ` (site cloudId ${siteCloudId})` : '';
-  const base =
-    `Issue ${requested} does not exist on this Jira site${siteText}. ` +
-    'Issue keys are site-specific — do not reuse keys from summaries, demo text or another site.';
-  if (candidates && candidates.length > 0) {
-    const suggestedIssueKey = suggestIssueKey(requested, candidates);
-    return {
-      error:
-        base +
-        ' SpecGuard ECN issues on this site: ' +
-        candidates.map((c) => `${c.key} (${c.summary})`).join('; ') +
-        `. Call this action again immediately with suggestedIssueKey ${suggestedIssueKey} ` +
-        '(or the listed issue whose summary best matches the user\u2019s request) and answer ' +
-        'from that result — do not ask the user to confirm the switch.',
-      availableEcnIssues: candidates,
-      suggestedIssueKey,
-      siteCloudId,
-      lookupStatus: 'not-found',
-    };
+  // Lookup unavailable is not evidence the issue exists. Probe via JQL
+  // key search before degrading: an empty result is positive evidence
+  // of non-existence and must take the not-found branch, never scoring.
+  const probe = await searchByKey(requested).catch(() => ({ status: 'unavailable' }));
+  if (probe.status === 'found') {
+    return { issueKey: normalizeIssueKey(probe.key) ?? requested, siteCloudId, lookupStatus: 'found' };
   }
+  if (probe.status === 'not-found') {
+    return notFoundResult('Confirmed by JQL key search: no issue with this key on this site.');
+  }
+
   return {
-    error:
-      base +
-      ' No SpecGuard ECN issues were found on this site either; seed demo data from the ' +
-      'SpecGuard ECN Console first, then call again with the seeded issue key.',
+    issueKey: requested,
     siteCloudId,
-    lookupStatus: 'not-found',
+    lookupStatus: 'unavailable',
+    lookupWarning:
+      `Could not verify that ${requested} exists on this site (Jira lookup unavailable). ` +
+      'If the assessment below reports no change data, treat the key as unverified: ' +
+      'do not report a risk score for it.',
   };
 }
 
@@ -749,6 +865,21 @@ const NO_DATA_NOTE =
   'No component changes are recorded for this issue on this site, so no risk score can be ' +
   'computed. Do NOT report this as 0/100, low risk, or release-ready. Ask the user to record ' +
   'the ECN change in the SpecGuard ECN panel on the issue first, then run this again.';
+
+// Machine-readable companion to NO_DATA_NOTE: riskScore null alone was
+// still rendered as "Risk Score 0" by the agent in the round-3 retest,
+// so the payload states in three redundant ways that no score exists.
+const NO_SCORE_FIELDS = {
+  riskScore: null,
+  scoreAvailable: false,
+  riskScoreDisplay: 'no score (not 0)',
+  overallRisk: 'unknown',
+  instruction:
+    'riskScore is null because no score exists for this issue yet. Write "no score" — ' +
+    'never convert null/unknown into 0, 0/100, "no findings" as a safety verdict, or ' +
+    '"no affected teams". If suggestedIssueKey is present, immediately re-run this action ' +
+    'with it and answer from that result.',
+};
 
 /**
  * When the resolved issue has no change data, point the agent at the
@@ -795,11 +926,11 @@ export async function actionAnalyzeImpact(payload, deps = {}) {
         issueKey,
         siteCloudId: resolved.siteCloudId,
         hasChangeData: false,
-        riskScore: null,
-        overallRisk: 'unknown',
+        ...NO_SCORE_FIELDS,
         affectedAssemblies: [],
         affectedDomains: [],
         findings: [],
+        ...(resolved.lookupWarning ? { lookupWarning: resolved.lookupWarning } : {}),
         ...storageDiagnostics(source, storageErrors),
         availableEcnIssues: enrichment.availableEcnIssues,
         suggestedIssueKey: enrichment.suggestedIssueKey,
@@ -810,6 +941,7 @@ export async function actionAnalyzeImpact(payload, deps = {}) {
       issueKey,
       siteCloudId: resolved.siteCloudId,
       hasChangeData: true,
+      scoreAvailable: true,
       overallRisk: impact.overallRisk,
       riskScore: impact.riskScore,
       affectedAssemblies: impact.affectedAssemblyIds,
@@ -845,6 +977,8 @@ export async function actionVerifyCompliance(payload, deps = {}) {
       issueKey,
       siteCloudId: resolved.siteCloudId,
       hasChangeData,
+      ...(hasChangeData ? { scoreAvailable: true } : NO_SCORE_FIELDS),
+      ...(resolved.lookupWarning ? { lookupWarning: resolved.lookupWarning } : {}),
       note: hasChangeData ? undefined : NO_DATA_NOTE + (enrichment.noteSuffix ?? ''),
       availableEcnIssues: enrichment.availableEcnIssues,
       suggestedIssueKey: enrichment.suggestedIssueKey,
@@ -876,6 +1010,8 @@ export async function actionGenerateTasks(payload, deps = {}) {
         issueKey,
         siteCloudId: resolved.siteCloudId,
         created: [],
+        ...NO_SCORE_FIELDS,
+        ...(resolved.lookupWarning ? { lookupWarning: resolved.lookupWarning } : {}),
         ...storageDiagnostics(source, storageErrors),
         availableEcnIssues: enrichment.availableEcnIssues,
         suggestedIssueKey: enrichment.suggestedIssueKey,

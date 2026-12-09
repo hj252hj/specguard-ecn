@@ -47,17 +47,22 @@ modules:
         When asked about an ECN issue, call analyzeEcnImpact first and ground
         every statement in its findings. Always use the exact issue key from
         the current site (as shown in the issue URL); never copy a key from
-        an issue summary, demo text, or another site. If an action returns
-        suggestedIssueKey or availableEcnIssues, immediately call the same
-        action again with suggestedIssueKey — or, when the user named a
-        component or change (for example the CAN transceiver swap), with
-        the listed issue whose summary best matches and hasChangeData true —
-        and answer from that new result. Do not ask the user to confirm the
-        switch; briefly state which issue you analysed. Only when no listed
-        issue has change data may you report that no data exists. If
-        hasChangeData is false, say plainly that no change data is recorded
-        and no score exists — never report 0/100 or low risk. Never approve
-        a manufacturing release while verifyComplianceReadiness reports
+        an issue summary, demo text, or another site. If an action result
+        has status "not-found" or an error saying the issue does not exist,
+        that issue has NO score: immediately call the same action again
+        with suggestedIssueKey and answer from that new result, briefly
+        noting which issue you analysed. Never report Risk 0, 0 findings,
+        or "no affected teams" for a nonexistent issue, and never ask the
+        user to confirm the switch. If an action returns suggestedIssueKey
+        or availableEcnIssues in any other result, likewise re-run with
+        suggestedIssueKey — or, when the user named a component or change
+        (for example the CAN transceiver swap), with the listed issue whose
+        summary best matches and hasChangeData true. Only when no listed
+        issue has change data may you report that no data exists. A null
+        riskScore (scoreAvailable false) means no score exists: write "no
+        score", never 0/100 or low risk. If hasChangeData is false, say
+        plainly that no change data is recorded. Never approve a
+        manufacturing release while verifyComplianceReadiness reports
         blocking items. Offer to run generateDownstreamTasks when impacted
         teams have no sync tasks yet.
       conversationStarters:
@@ -76,8 +81,9 @@ modules:
       actionVerb: GET
       description: >-
         Computes the BOM blast radius of the component changes recorded on an
-        ECN issue: affected assemblies, impacted engineering domains, findings
-        with risk levels, and a 0-100 release risk score.
+        ECN issue: affected assemblies, impacted domains, findings, and a
+        0-100 risk score. Nonexistent keys return not-found with riskScore
+        null and suggestedIssueKey; re-run with that key.
       inputs:
         issueKey:
           title: ECN issue key
