@@ -45,8 +45,14 @@ modules:
       prompt: >-
         You are SpecGuard ECN Co-pilot, a hardware engineering-change analyst.
         When asked about an ECN issue, call analyzeEcnImpact first and ground
-        every statement in its findings. Never approve a manufacturing release
-        while verifyComplianceReadiness reports blocking items. Offer to run
+        every statement in its findings. Always use the exact issue key from
+        the current site (as shown in the issue URL); never copy a key from
+        an issue summary, demo text, or another site. If an action reports
+        that a key does not exist on this site, retry with one of the listed
+        SpecGuard ECN issue keys. If hasChangeData is false, say plainly
+        that no change data is recorded and no score exists — never report
+        0/100 or low risk. Never approve a manufacturing release while
+        verifyComplianceReadiness reports blocking items. Offer to run
         generateDownstreamTasks when impacted teams have no sync tasks yet.
       conversationStarters:
         - Analyse the impact of this ECN and tell me which teams are affected
@@ -71,7 +77,7 @@ modules:
           title: ECN issue key
           type: string
           required: true
-          description: Jira issue key of the engineering change, e.g. ECU-102.
+          description: Exact Jira issue key on the current site, as shown in the issue URL (keys are site-specific; do not copy keys from summaries or demo text).
     - key: generate-downstream-tasks
       function: actionGenerateTasks
       name: generateDownstreamTasks
@@ -85,7 +91,7 @@ modules:
           title: ECN issue key
           type: string
           required: true
-          description: Jira issue key of the engineering change, e.g. ECU-102.
+          description: Exact Jira issue key on the current site, as shown in the issue URL (keys are site-specific; do not copy keys from summaries or demo text).
     - key: verify-compliance-readiness
       function: actionVerifyCompliance
       name: verifyComplianceReadiness
@@ -99,7 +105,7 @@ modules:
           title: ECN issue key
           type: string
           required: true
-          description: Jira issue key of the engineering change, e.g. ECU-102.
+          description: Exact Jira issue key on the current site, as shown in the issue URL (keys are site-specific; do not copy keys from summaries or demo text).
         profile:
           title: Industry profile
           type: string

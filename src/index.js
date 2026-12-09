@@ -15,7 +15,7 @@
 //    a bare 500 / infinite loading state.
 
 import ResolverImport from '@forge/resolver';
-import api, { route } from '@forge/api';
+import api, { route, getAppContext } from '@forge/api';
 import { kvs } from '@forge/kvs';
 
 import { analyzeImpact, sanitizeChanges } from '../dist/engine/bom-graph.js';
@@ -348,21 +348,192 @@ export async function releaseGateValidator(payload) {
 // ---------------------------------------------------------------------------
 
 function actionIssueKey(payload) {
-  return payload?.issueKey ?? payload?.context?.jira?.issueKey ?? null;
+  const raw =
+    payload?.issueKey ??
+    payload?.context?.jira?.issueKey ??
+    payload?.context?.issueKey ??
+    payload?.context?.issue?.key ??
+    null;
+  return normalizeIssueKey(raw);
 }
+
+/** Canonical form for comparison: trimmed, upper-case, or null. */
+export function normalizeIssueKey(raw) {
+  if (typeof raw !== 'string') return null;
+  const key = raw.trim().toUpperCase();
+  return key.length > 0 ? key : null;
+}
+
+/**
+ * Cloud id of the site this invocation is running on, from the Forge
+ * invocation context. Null outside the Forge runtime (unit tests) or when
+ * the context carries no installation contexts. KVS is already scoped to
+ * the app installation on this site; the cloud id is used to resolve and
+ * explain issue lookups against the correct site.
+ */
+function currentSiteCloudId() {
+  try {
+    const contexts = getAppContext()?.installation?.contexts ?? [];
+    return contexts.find((c) => c?.cloudId)?.cloudId ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Look an issue up on the invocation site.
+ * Returns { status: 'found', key, summary } with the site's canonical key,
+ * { status: 'not-found' } when Jira says the key does not exist here, or
+ * { status: 'unavailable' } when the lookup itself could not run (outside
+ * the Forge runtime, network fault) so callers can degrade gracefully.
+ */
+async function jiraLookupIssue(issueKey) {
+  try {
+    const res = await api.asApp().requestJira(
+      route`/rest/api/3/issue/${issueKey}?fields=summary,labels`,
+      { headers: { Accept: 'application/json' } },
+    );
+    if (res.status === 404) return { status: 'not-found' };
+    const body = await res.json().catch(() => null);
+    if (res.ok && body?.key) {
+      return { status: 'found', key: body.key, summary: body.fields?.summary ?? '' };
+    }
+    return { status: 'unavailable', error: jiraErrorText(body) };
+  } catch (err) {
+    return { status: 'unavailable', error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+/**
+ * SpecGuard ECN issues that exist on the invocation site (seeded demo
+ * issues carry the specguard-ecn label), annotated with whether change
+ * data is recorded for each. Null when search is unavailable.
+ */
+async function jiraSearchEcnIssues() {
+  const jql = 'labels = specguard-ecn ORDER BY created ASC';
+  const attempts = [
+    () =>
+      api.asApp().requestJira(route`/rest/api/3/search/jql`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify({ jql, fields: ['summary'], maxResults: 20 }),
+      }),
+    () =>
+      api.asApp().requestJira(route`/rest/api/3/search?jql=${jql}&fields=summary&maxResults=20`, {
+        headers: { Accept: 'application/json' },
+      }),
+  ];
+  for (const attempt of attempts) {
+    try {
+      const res = await attempt();
+      const body = await res.json().catch(() => null);
+      if (res.ok && Array.isArray(body?.issues)) {
+        const candidates = [];
+        for (const issue of body.issues) {
+          if (!issue?.key) continue;
+          const { ecn } = await loadEcn(issue.key);
+          candidates.push({
+            key: issue.key,
+            summary: issue.fields?.summary ?? '',
+            hasChangeData: ecn.changes.length > 0,
+          });
+        }
+        return candidates;
+      }
+    } catch {
+      // Try the next search shape; null below means "search unavailable".
+    }
+  }
+  return null;
+}
+
+/**
+ * Resolve a Rovo-supplied issue key against the invocation site before any
+ * KVS read. Rovo agents routinely pass keys copied from summaries, demo
+ * text or another site (the blind-test failure: ECU-* keys on a site whose
+ * project key is KAN), and a raw KVS read for a foreign key silently
+ * returns "no changes" → risk 0/100, contradicting the panel.
+ *
+ * Outcomes:
+ *  - { issueKey } canonical key on this site (or the requested key when
+ *    the Jira lookup is unavailable, e.g. outside the Forge runtime).
+ *  - { error, availableEcnIssues? } when the key does not exist on this
+ *    site, listing the SpecGuard ECN issues that do so the agent can
+ *    retry with a real key instead of reporting a bogus score.
+ *
+ * `deps` is injectable for regression tests.
+ */
+export async function resolveActionIssue(requestedKey, deps = {}) {
+  const lookup = deps.lookupIssue ?? jiraLookupIssue;
+  const search = deps.searchEcnIssues ?? jiraSearchEcnIssues;
+  const siteCloudId = deps.siteCloudId ?? currentSiteCloudId();
+
+  const requested = normalizeIssueKey(requestedKey);
+  if (!requested) return { error: 'issueKey is required, e.g. KAN-1.' };
+
+  const found = await lookup(requested);
+  if (found.status === 'found') {
+    return { issueKey: normalizeIssueKey(found.key) ?? requested, siteCloudId, lookupStatus: 'found' };
+  }
+  if (found.status === 'unavailable') {
+    return { issueKey: requested, siteCloudId, lookupStatus: 'unavailable' };
+  }
+
+  const candidates = await search().catch(() => null);
+  const siteText = siteCloudId ? ` (site cloudId ${siteCloudId})` : '';
+  const base =
+    `Issue ${requested} does not exist on this Jira site${siteText}. ` +
+    'Issue keys are site-specific — do not reuse keys from summaries, demo text or another site.';
+  if (candidates && candidates.length > 0) {
+    return {
+      error:
+        base +
+        ' SpecGuard ECN issues on this site: ' +
+        candidates.map((c) => `${c.key} (${c.summary})`).join('; ') +
+        '. Call again with one of these keys.',
+      availableEcnIssues: candidates,
+      siteCloudId,
+      lookupStatus: 'not-found',
+    };
+  }
+  return {
+    error:
+      base +
+      ' No SpecGuard ECN issues were found on this site either; seed demo data from the ' +
+      'SpecGuard ECN Console first, then call again with the seeded issue key.',
+    siteCloudId,
+    lookupStatus: 'not-found',
+  };
+}
+
+const NO_DATA_NOTE =
+  'No component changes are recorded for this issue on this site, so no risk score can be ' +
+  'computed. Do NOT report this as 0/100, low risk, or release-ready. Ask the user to record ' +
+  'the ECN change in the SpecGuard ECN panel on the issue first, then run this again.';
 
 export async function actionAnalyzeImpact(payload) {
   try {
-    const issueKey = actionIssueKey(payload);
-    if (!issueKey) return { error: 'issueKey is required, e.g. ECU-102.' };
+    const resolved = await resolveActionIssue(actionIssueKey(payload));
+    if (resolved.error) return resolved;
+    const issueKey = resolved.issueKey;
     const { impact, hasChangeData } = await assessIssue(issueKey);
+    if (!hasChangeData) {
+      return {
+        issueKey,
+        siteCloudId: resolved.siteCloudId,
+        hasChangeData: false,
+        riskScore: null,
+        overallRisk: 'unknown',
+        affectedAssemblies: [],
+        affectedDomains: [],
+        findings: [],
+        note: NO_DATA_NOTE,
+      };
+    }
     return {
       issueKey,
-      hasChangeData,
-      note: hasChangeData
-        ? undefined
-        : 'No component changes are recorded on this issue yet, so there is no blast radius to analyse. ' +
-          'Ask the user to record the ECN change in the SpecGuard ECN panel first.',
+      siteCloudId: resolved.siteCloudId,
+      hasChangeData: true,
       overallRisk: impact.overallRisk,
       riskScore: impact.riskScore,
       affectedAssemblies: impact.affectedAssemblyIds,
@@ -381,8 +552,9 @@ export async function actionAnalyzeImpact(payload) {
 
 export async function actionVerifyCompliance(payload) {
   try {
-    const issueKey = actionIssueKey(payload);
-    if (!issueKey) return { error: 'issueKey is required, e.g. ECU-102.' };
+    const resolved = await resolveActionIssue(actionIssueKey(payload));
+    if (resolved.error) return resolved;
+    const issueKey = resolved.issueKey;
     const { ecn } = await loadEcn(issueKey);
     if (payload.profile) {
       if (!Object.hasOwn(PROFILES, payload.profile)) {
@@ -393,7 +565,9 @@ export async function actionVerifyCompliance(payload) {
     const { compliance, hasChangeData } = assess(ecn);
     return {
       issueKey,
+      siteCloudId: resolved.siteCloudId,
       hasChangeData,
+      note: hasChangeData ? undefined : NO_DATA_NOTE,
       profile: compliance.profile,
       releaseReady: compliance.releaseReady && hasChangeData,
       blockers: compliance.items
@@ -408,16 +582,16 @@ export async function actionVerifyCompliance(payload) {
 
 export async function actionGenerateTasks(payload) {
   try {
-    const issueKey = actionIssueKey(payload);
-    if (!issueKey) return { error: 'issueKey is required, e.g. ECU-102.' };
+    const resolved = await resolveActionIssue(actionIssueKey(payload));
+    if (resolved.error) return resolved;
+    const issueKey = resolved.issueKey;
     const { impact, compliance, hasChangeData } = await assessIssue(issueKey);
     if (!hasChangeData) {
       return {
         issueKey,
+        siteCloudId: resolved.siteCloudId,
         created: [],
-        note:
-          'No component changes are recorded on this issue yet, so no downstream sync tasks were created. ' +
-          'Record the ECN change in the SpecGuard ECN panel first, then run this again.',
+        note: NO_DATA_NOTE,
       };
     }
     const specs = generateDownstreamTasks(impact, compliance);
