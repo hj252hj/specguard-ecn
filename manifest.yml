@@ -1,0 +1,141 @@
+app:
+  id: ari:cloud:ecosystem::app/52d6ad03-32b9-44e9-9b9e-01f13d88d5ca
+  runtime:
+    name: nodejs24.x
+  rovo:
+    tag: specgrd
+    description: ECN BOM blast-radius analysis and manufacturing compliance gating for hardware teams
+    keywords:
+      - ecn
+      - bom
+      - compliance
+      - hardware
+
+modules:
+  jira:issuePanel:
+    - key: specguard-panel
+      resource: main
+      resolver:
+        function: resolver
+      render: native
+      title: SpecGuard ECN
+      icon: https://developer.atlassian.com/platform/forge/images/icons/issue-panel.svg
+
+  jira:globalPage:
+    - key: specguard-global
+      resource: global
+      resolver:
+        function: resolver
+      render: native
+      title: SpecGuard ECN Console
+      icon: https://developer.atlassian.com/platform/forge/images/icons/global-page.svg
+
+  jira:workflowValidator:
+    - key: specguard-release-gate
+      function: releaseGateValidator
+      name: SpecGuard manufacturing release gate
+      description: Blocks release transitions while critical compliance findings are open.
+
+  rovo:agent:
+    - key: specguard-agent
+      name: SpecGuard ECN Co-pilot
+      description: >-
+        Analyses hardware engineering changes (ECN) for BOM blast radius and
+        manufacturing compliance, and dispatches cross-team sync tasks.
+      prompt: >-
+        You are SpecGuard ECN Co-pilot, a hardware engineering-change analyst.
+        When asked about an ECN issue, call analyzeEcnImpact first and ground
+        every statement in its findings. Never approve a manufacturing release
+        while verifyComplianceReadiness reports blocking items. Offer to run
+        generateDownstreamTasks when impacted teams have no sync tasks yet.
+      conversationStarters:
+        - Analyse the impact of this ECN and tell me which teams are affected
+        - Is this change ready for manufacturing release?
+        - Create sync tasks for every impacted team
+      actions:
+        - analyze-ecn-impact
+        - generate-downstream-tasks
+        - verify-compliance-readiness
+
+  action:
+    - key: analyze-ecn-impact
+      function: actionAnalyzeImpact
+      name: analyzeEcnImpact
+      actionVerb: GET
+      description: >-
+        Computes the BOM blast radius of the component changes recorded on an
+        ECN issue: affected assemblies, impacted engineering domains, findings
+        with risk levels, and a 0-100 release risk score.
+      inputs:
+        issueKey:
+          title: ECN issue key
+          type: string
+          required: true
+          description: Jira issue key of the engineering change, e.g. ECU-102.
+    - key: generate-downstream-tasks
+      function: actionGenerateTasks
+      name: generateDownstreamTasks
+      actionVerb: CREATE
+      description: >-
+        Creates linked Jira sync tasks for every engineering domain impacted by
+        the ECN (firmware, PCB layout, EMC lab, procurement, test, compliance),
+        each with acceptance criteria derived from the impact findings.
+      inputs:
+        issueKey:
+          title: ECN issue key
+          type: string
+          required: true
+          description: Jira issue key of the engineering change, e.g. ECU-102.
+    - key: verify-compliance-readiness
+      function: actionVerifyCompliance
+      name: verifyComplianceReadiness
+      actionVerb: GET
+      description: >-
+        Evaluates the post-change BOM against an industry compliance profile
+        (automotive AEC-Q100/ISO 26262, medical IEC 60601, or consumer) and
+        reports whether manufacturing release is blocked, and by what.
+      inputs:
+        issueKey:
+          title: ECN issue key
+          type: string
+          required: true
+          description: Jira issue key of the engineering change, e.g. ECU-102.
+        profile:
+          title: Industry profile
+          type: string
+          required: false
+          description: One of automotive, medical, consumer. Defaults to the profile stored on the issue.
+
+  rovo:mcp:
+    - key: specguard-mcp
+      name: SpecGuard ECN tools
+      tools:
+        - analyze-ecn-impact
+        - generate-downstream-tasks
+        - verify-compliance-readiness
+
+  function:
+    - key: resolver
+      handler: index.handler
+    - key: releaseGateValidator
+      handler: index.releaseGateValidator
+    - key: actionAnalyzeImpact
+      handler: index.actionAnalyzeImpact
+    - key: actionGenerateTasks
+      handler: index.actionGenerateTasks
+    - key: actionVerifyCompliance
+      handler: index.actionVerifyCompliance
+
+resources:
+  - key: main
+    path: src/frontend/panel.jsx
+  - key: global
+    path: src/frontend/global.jsx
+
+permissions:
+  scopes:
+    - read:jira-work
+    - write:jira-work
+    - storage:app
+  # Zero external egress by design: no external.fetch declarations.
+  # No Forge LLM usage anywhere in this app (developer bill stays $0).
