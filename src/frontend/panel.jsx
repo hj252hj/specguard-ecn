@@ -15,6 +15,22 @@ import { invoke } from '@forge/bridge';
 
 const LEVEL_APPEARANCE = { critical: 'removed', major: 'inprogress', minor: 'default' };
 const STATUS_APPEARANCE = { pass: 'success', fail: 'removed', manual: 'inprogress' };
+const DOMAIN_LABEL = {
+  firmware: 'Firmware',
+  'pcb-layout': 'PCB Layout',
+  'emc-lab': 'EMC Lab',
+  procurement: 'Procurement',
+  'test-validation': 'Test & Validation',
+  compliance: 'Compliance',
+};
+const LEVEL_ORDER = { critical: 0, major: 1, minor: 2 };
+
+function riskBand(score) {
+  if (score >= 75) return { label: 'Severe release risk', appearance: 'removed' };
+  if (score >= 40) return { label: 'Elevated release risk', appearance: 'inprogress' };
+  if (score > 0) return { label: 'Low release risk', appearance: 'default' };
+  return { label: 'No release risk detected', appearance: 'success' };
+}
 
 function App() {
   const [data, setData] = useState(null);
@@ -78,7 +94,34 @@ function App() {
 
   const { impact, compliance, ecn } = data;
   const hasChangeData = data.hasChangeData ?? (ecn.changes?.length ?? 0) > 0;
-  const blocked = !hasChangeData || !compliance.releaseReady || impact.findings.some((f) => f.level === 'critical');
+  const criticalFindings = impact.findings.filter((f) => f.level === 'critical');
+  const blocked = !hasChangeData || !compliance.releaseReady || criticalFindings.length > 0;
+  const band = riskBand(impact.riskScore);
+
+  const componentById = new Map((ecn.bom?.components ?? []).map((c) => [c.id, c]));
+  const assemblyById = new Map((ecn.bom?.assemblies ?? []).map((a) => [a.id, a]));
+  const refdesByComponent = new Map();
+  for (const line of ecn.bom?.bomLines ?? []) {
+    const list = refdesByComponent.get(line.componentId) ?? [];
+    list.push(line.refdes);
+    refdesByComponent.set(line.componentId, list);
+  }
+  const affectedAssemblies = (impact.affectedAssemblyIds ?? [])
+    .map((id) => assemblyById.get(id)?.name ?? id)
+    .join(' → ');
+
+  const blockingReasons = [];
+  if (!hasChangeData) blockingReasons.push('no component changes recorded on this issue yet');
+  if (criticalFindings.length > 0)
+    blockingReasons.push(`${criticalFindings.length} critical impact finding(s) open`);
+  if (!compliance.releaseReady)
+    blockingReasons.push(`${compliance.blockingItemIds.length} compliance item(s) blocking release`);
+
+  const findingsByDomain = [...impact.findings].sort(
+    (a, b) =>
+      (DOMAIN_LABEL[a.domain] ?? a.domain).localeCompare(DOMAIN_LABEL[b.domain] ?? b.domain) ||
+      LEVEL_ORDER[a.level] - LEVEL_ORDER[b.level],
+  );
 
   return (
     <Stack space="space.200">
@@ -88,10 +131,13 @@ function App() {
           {blocked ? 'BLOCKED' : 'READY'}
         </Lozenge>
         <Badge>{`Risk ${impact.riskScore}/100`}</Badge>
-        <Lozenge appearance={LEVEL_APPEARANCE[impact.overallRisk]}>
-          {impact.overallRisk.toUpperCase()}
-        </Lozenge>
+        <Lozenge appearance={band.appearance}>{band.label}</Lozenge>
       </Inline>
+      <Text>
+        {blocked
+          ? `Release is blocked because ${blockingReasons.join('; ')}. The workflow validator enforces the same gate on release transitions.`
+          : 'All impact findings are non-critical and every compliance item passes or is signed off. This ECN may proceed to Approved for Manufacturing.'}
+      </Text>
 
       {actionError && (
         <SectionMessage appearance="error" title="Action failed">
@@ -118,15 +164,6 @@ function App() {
         </SectionMessage>
       )}
 
-      {blocked && hasChangeData && (
-        <SectionMessage appearance="error" title="Release is blocked">
-          <Text>
-            Critical findings or open compliance items must be resolved before this ECN can move
-            to Approved for Manufacturing. The workflow validator enforces the same gate.
-          </Text>
-        </SectionMessage>
-      )}
-
       <Inline space="space.100" alignBlock="center">
         <Text>Industry profile:</Text>
         <Select
@@ -149,12 +186,43 @@ function App() {
         </Button>
       </Inline>
 
+      {hasChangeData && (
+        <Stack space="space.100">
+          <Heading size="small">Blast radius</Heading>
+          <Text>
+            {`${impact.changedComponentIds.length} component(s) changed · ${impact.affectedAssemblyIds.length} assembl${impact.affectedAssemblyIds.length === 1 ? 'y' : 'ies'} affected · ${impact.affectedDomains.length} engineering domain(s) impacted · ${impact.findings.length} finding(s) (${criticalFindings.length} critical)`}
+          </Text>
+          {affectedAssemblies && <Text>{`Affected assemblies: ${affectedAssemblies}`}</Text>}
+          <Inline space="space.100" alignBlock="center">
+            <Text>Impacted teams:</Text>
+            {impact.affectedDomains.map((d) => (
+              <Lozenge key={d} appearance="inprogress">
+                {DOMAIN_LABEL[d] ?? d}
+              </Lozenge>
+            ))}
+          </Inline>
+          {(ecn.changes ?? []).map((change, i) => {
+            const comp = componentById.get(change.componentId);
+            const refdes = (refdesByComponent.get(change.componentId) ?? []).join(', ');
+            return (
+              <Box key={i} padding="space.100">
+                <Text>
+                  {`${refdes ? `${refdes} · ` : ''}${comp?.name ?? change.componentId}: ${comp?.mpn ?? '?'}${change.newMpn ? ` → ${change.newMpn}` : ''}`}
+                </Text>
+                <Text>{`Reason: ${change.reason}`}</Text>
+              </Box>
+            );
+          })}
+        </Stack>
+      )}
+
       <Heading size="small">Impact findings</Heading>
       {impact.findings.length === 0 && <Text>No changes recorded yet. Apply a demo change or record an ECN change to run the analysis.</Text>}
-      {impact.findings.map((f) => (
+      {findingsByDomain.map((f) => (
         <Box key={f.id} padding="space.100">
           <Inline space="space.100" alignBlock="center">
             <Lozenge appearance={LEVEL_APPEARANCE[f.level]}>{f.level.toUpperCase()}</Lozenge>
+            <Lozenge appearance="default">{DOMAIN_LABEL[f.domain] ?? f.domain}</Lozenge>
             <Text>{f.title}</Text>
           </Inline>
           <Text>{f.detail}</Text>
@@ -162,6 +230,9 @@ function App() {
       ))}
 
       <Heading size="small">Compliance checklist</Heading>
+      <Text>
+        {`${compliance.items.filter((i) => i.status === 'pass').length}/${compliance.items.length} items passing · ${compliance.blockingItemIds.length} blocking`}
+      </Text>
       {compliance.items.map((item) => (
         <Box key={item.id} padding="space.100">
           <Inline space="space.100" alignBlock="center">
