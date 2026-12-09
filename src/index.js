@@ -39,6 +39,97 @@ const resolver = new Resolver();
 const ecnKey = (issueKey) => `ecn:${issueKey}`;
 const auditKey = (issueKey) => `audit:${issueKey}`;
 
+// ECN records live on the Jira issue itself (issue properties) as the
+// source of truth, with KVS as a same-partition cache/legacy fallback.
+//
+// Why: Forge KVS is partitioned by app installation context. The issue
+// panel and workflow validator run in the Jira-site installation context,
+// but Rovo actions invoked from Rovo surfaces can land in a different
+// context whose KVS partition is empty — the 2026-12-09 demo-site retest
+// showed the panel at Risk 100/100 while the agent read hasChangeData
+// false for the same issue, even right after Apply demo wrote the record.
+// Jira REST calls resolve the site correctly in every context, and issue
+// properties travel with the issue, so panel, validator and Rovo actions
+// all read the same bytes. KVS-only records from earlier versions are
+// migrated onto the issue on first read.
+const ECN_PROPERTY_KEY = 'specguard-ecn';
+const AUDIT_PROPERTY_KEY = 'specguard-audit';
+const AUDIT_CAP = 50;
+// Jira issue-property values are capped at 32KB; stay safely under it.
+const PROPERTY_MAX_BYTES = 30000;
+
+function errText(err) {
+  return err instanceof Error ? err.message : String(err);
+}
+
+/**
+ * Read one issue property via the app identity.
+ * Returns { status: 'found', value } | { status: 'missing' } |
+ * { status: 'unavailable', error } — never throws.
+ */
+async function jiraGetIssueProperty(issueKey, propertyKey) {
+  try {
+    const res = await api.asApp().requestJira(
+      route`/rest/api/3/issue/${issueKey}/properties/${propertyKey}`,
+      { headers: { Accept: 'application/json' } },
+    );
+    if (res.status === 404) return { status: 'missing' };
+    const body = await res.json().catch(() => null);
+    if (res.ok && body && 'value' in body) return { status: 'found', value: body.value };
+    return { status: 'unavailable', error: jiraErrorText(body) };
+  } catch (err) {
+    return { status: 'unavailable', error: errText(err) };
+  }
+}
+
+/** Write one issue property via the app identity. Never throws. */
+async function jiraSetIssueProperty(issueKey, propertyKey, value) {
+  try {
+    const res = await api.asApp().requestJira(
+      route`/rest/api/3/issue/${issueKey}/properties/${propertyKey}`,
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(value),
+      },
+    );
+    if (res.ok) return { status: 'ok' };
+    const body = await res.json().catch(() => null);
+    return { status: 'unavailable', error: jiraErrorText(body) };
+  } catch (err) {
+    return { status: 'unavailable', error: errText(err) };
+  }
+}
+
+async function kvsGetSafe(key) {
+  try {
+    const value = await kvs.get(key);
+    return value === undefined ? { status: 'missing' } : { status: 'found', value };
+  } catch (err) {
+    return { status: 'unavailable', error: errText(err) };
+  }
+}
+
+async function kvsSetSafe(key, value) {
+  try {
+    await kvs.set(key, value);
+    return { status: 'ok' };
+  } catch (err) {
+    return { status: 'unavailable', error: errText(err) };
+  }
+}
+
+const defaultStorageDeps = {
+  propertyGet: jiraGetIssueProperty,
+  propertySet: jiraSetIssueProperty,
+  kvsGet: kvsGetSafe,
+  kvsSet: kvsSetSafe,
+};
+
+function storageDeps(deps) {
+  return { ...defaultStorageDeps, ...(deps ?? {}) };
+}
+
 function defaultEcn() {
   return { bom: DEMO_BOM, changes: [], profile: 'automotive', confirmedManualIds: [] };
 }
@@ -64,26 +155,121 @@ function normalizeEcn(stored) {
   return { ecn: { bom, changes, profile, confirmedManualIds }, droppedChangeIds: droppedIds };
 }
 
-async function loadEcn(issueKey) {
-  if (!issueKey) return { ecn: defaultEcn(), droppedChangeIds: [] };
-  let stored;
-  try {
-    stored = await kvs.get(ecnKey(issueKey));
-  } catch {
-    stored = undefined;
+/**
+ * Load an issue's ECN record. Read order: issue property (source of
+ * truth, visible from every invocation context) → KVS (legacy records
+ * and same-partition cache; a KVS hit is migrated onto the issue so
+ * other contexts can read it) → demo default with no changes.
+ *
+ * Returns { ecn, droppedChangeIds, source, storageErrors } where source
+ * is 'issue-property' | 'kvs' | 'default'. Storage failures are recorded
+ * in storageErrors instead of being silently swallowed — a silent miss
+ * is exactly how the panel/agent data split hid during the retest.
+ * `deps` is injectable for regression tests.
+ */
+export async function loadEcn(issueKey, deps = {}) {
+  const d = storageDeps(deps);
+  const storageErrors = [];
+  if (!issueKey) {
+    return { ecn: defaultEcn(), droppedChangeIds: [], source: 'default', storageErrors };
   }
-  return normalizeEcn(stored);
+
+  const prop = await d
+    .propertyGet(issueKey, ECN_PROPERTY_KEY)
+    .catch((err) => ({ status: 'unavailable', error: errText(err) }));
+  if (prop.status === 'found') {
+    const { ecn, droppedChangeIds } = normalizeEcn(prop.value);
+    return { ecn, droppedChangeIds, source: 'issue-property', storageErrors };
+  }
+  if (prop.status === 'unavailable') {
+    storageErrors.push(`issue-property read failed: ${prop.error}`);
+  }
+
+  const kv = await d
+    .kvsGet(ecnKey(issueKey))
+    .catch((err) => ({ status: 'unavailable', error: errText(err) }));
+  if (kv.status === 'found') {
+    const { ecn, droppedChangeIds } = normalizeEcn(kv.value);
+    const migrated = await d
+      .propertySet(issueKey, ECN_PROPERTY_KEY, ecn)
+      .catch((err) => ({ status: 'unavailable', error: errText(err) }));
+    if (migrated.status !== 'ok') {
+      storageErrors.push(`issue-property migration failed: ${migrated.error}`);
+    }
+    return { ecn, droppedChangeIds, source: 'kvs', storageErrors };
+  }
+  if (kv.status === 'unavailable') {
+    storageErrors.push(`kvs read failed: ${kv.error}`);
+  }
+
+  return { ecn: defaultEcn(), droppedChangeIds: [], source: 'default', storageErrors };
 }
 
-async function saveEcn(issueKey, ecn) {
-  await kvs.set(ecnKey(issueKey), ecn);
+/**
+ * Persist an ECN record to the issue property and to KVS. Returns
+ * { propertyOk, kvsOk, errors } so callers can fail loudly when neither
+ * store accepted the write instead of showing a phantom assessment.
+ */
+export async function saveEcn(issueKey, ecn, deps = {}) {
+  const d = storageDeps(deps);
+  const errors = [];
+
+  let propertyOk = false;
+  const approxBytes = JSON.stringify(ecn)?.length ?? 0;
+  if (approxBytes > PROPERTY_MAX_BYTES) {
+    errors.push(
+      `issue-property write skipped: record is ~${approxBytes} bytes, over the ${PROPERTY_MAX_BYTES}-byte budget`,
+    );
+  } else {
+    const prop = await d
+      .propertySet(issueKey, ECN_PROPERTY_KEY, ecn)
+      .catch((err) => ({ status: 'unavailable', error: errText(err) }));
+    propertyOk = prop.status === 'ok';
+    if (!propertyOk) errors.push(`issue-property write failed: ${prop.error}`);
+  }
+
+  const kv = await d
+    .kvsSet(ecnKey(issueKey), ecn)
+    .catch((err) => ({ status: 'unavailable', error: errText(err) }));
+  const kvsOk = kv.status === 'ok';
+  if (!kvsOk) errors.push(`kvs write failed: ${kv.error}`);
+
+  return { propertyOk, kvsOk, errors };
 }
 
-async function appendAudit(issueKey, entry) {
+function storageFailureError(saveResult) {
+  return {
+    error:
+      'SpecGuard could not persist the ECN record (' +
+      saveResult.errors.join('; ') +
+      '). The change was not saved; retry, and if it persists check the app logs (forge logs).',
+  };
+}
+
+function storageWarning(saveResult) {
+  return saveResult.errors.length > 0
+    ? `Saved with a storage warning: ${saveResult.errors.join('; ')}`
+    : undefined;
+}
+
+async function loadAudit(issueKey, deps = {}) {
+  const d = storageDeps(deps);
+  const prop = await d
+    .propertyGet(issueKey, AUDIT_PROPERTY_KEY)
+    .catch(() => ({ status: 'unavailable' }));
+  if (prop.status === 'found' && Array.isArray(prop.value)) return prop.value;
+  const kv = await d.kvsGet(auditKey(issueKey)).catch(() => ({ status: 'unavailable' }));
+  return kv.status === 'found' && Array.isArray(kv.value) ? kv.value : [];
+}
+
+async function appendAudit(issueKey, entry, deps = {}) {
   try {
-    const log = (await kvs.get(auditKey(issueKey))) ?? [];
+    const d = storageDeps(deps);
+    const log = await loadAudit(issueKey, d);
     log.push({ ...entry, at: new Date().toISOString() });
-    await kvs.set(auditKey(issueKey), log);
+    const capped = log.slice(-AUDIT_CAP);
+    await d.propertySet(issueKey, AUDIT_PROPERTY_KEY, capped).catch(() => null);
+    await d.kvsSet(auditKey(issueKey), capped).catch(() => null);
   } catch {
     // Audit is best-effort; never fail the user action over it.
   }
@@ -96,10 +282,10 @@ function assess(ecn) {
 }
 
 /** Run an assessment, converting any unexpected failure into a payload. */
-async function assessIssue(issueKey) {
-  const { ecn, droppedChangeIds } = await loadEcn(issueKey);
+export async function assessIssue(issueKey, deps = {}) {
+  const { ecn, droppedChangeIds, source, storageErrors } = await loadEcn(issueKey, deps);
   const { impact, compliance, hasChangeData } = assess(ecn);
-  return { ecn, impact, compliance, hasChangeData, droppedChangeIds };
+  return { ecn, impact, compliance, hasChangeData, droppedChangeIds, source, storageErrors };
 }
 
 function errorPayload(err) {
@@ -165,8 +351,9 @@ function adfParagraphs(lines) {
 resolver.define('getAssessment', async ({ context }) => {
   try {
     const issueKey = context.extension.issue.key;
-    const { ecn, impact, compliance, hasChangeData, droppedChangeIds } = await assessIssue(issueKey);
-    const audit = (await kvs.get(auditKey(issueKey)).catch(() => null)) ?? [];
+    const { ecn, impact, compliance, hasChangeData, droppedChangeIds, source, storageErrors } =
+      await assessIssue(issueKey);
+    const audit = await loadAudit(issueKey);
     return {
       issueKey,
       ecn,
@@ -174,6 +361,8 @@ resolver.define('getAssessment', async ({ context }) => {
       compliance,
       hasChangeData,
       droppedChangeIds,
+      dataSource: source,
+      storageErrors,
       audit,
       profiles: Object.keys(PROFILES),
     };
@@ -190,9 +379,10 @@ resolver.define('setProfile', async ({ payload, context }) => {
     }
     const { ecn } = await loadEcn(issueKey);
     ecn.profile = payload.profile;
-    await saveEcn(issueKey, ecn);
+    const saved = await saveEcn(issueKey, ecn);
+    if (!saved.propertyOk && !saved.kvsOk) return storageFailureError(saved);
     await appendAudit(issueKey, { action: 'profile-changed', profile: payload.profile });
-    return { ecn, ...assess(ecn) };
+    return { ecn, ...assess(ecn), storageWarning: storageWarning(saved) };
   } catch (err) {
     return errorPayload(err);
   }
@@ -205,13 +395,14 @@ resolver.define('confirmManualItem', async ({ payload, context }) => {
     if (!ecn.confirmedManualIds.includes(payload.ruleId)) {
       ecn.confirmedManualIds.push(payload.ruleId);
     }
-    await saveEcn(issueKey, ecn);
+    const saved = await saveEcn(issueKey, ecn);
+    if (!saved.propertyOk && !saved.kvsOk) return storageFailureError(saved);
     await appendAudit(issueKey, {
       action: 'manual-item-confirmed',
       ruleId: payload.ruleId,
       by: context.accountId,
     });
-    return { ecn, ...assess(ecn) };
+    return { ecn, ...assess(ecn), storageWarning: storageWarning(saved) };
   } catch (err) {
     return errorPayload(err);
   }
@@ -222,9 +413,10 @@ resolver.define('applyDemoChange', async ({ payload, context }) => {
     const issueKey = context.extension.issue.key;
     const { ecn } = await loadEcn(issueKey);
     ecn.changes = payload.variant === 'ldo' ? DEMO_CHANGE_LDO_SECOND_SOURCE : DEMO_CHANGE_CAN_SWAP;
-    await saveEcn(issueKey, ecn);
+    const saved = await saveEcn(issueKey, ecn);
+    if (!saved.propertyOk && !saved.kvsOk) return storageFailureError(saved);
     await appendAudit(issueKey, { action: 'demo-change-applied', variant: payload.variant });
-    return { ecn, ...assess(ecn) };
+    return { ecn, ...assess(ecn), storageWarning: storageWarning(saved) };
   } catch (err) {
     return errorPayload(err);
   }
@@ -261,7 +453,14 @@ resolver.define('seedDemoIssues', async ({ context }) => {
     if (result.key) {
       const { ecn } = await loadEcn(result.key);
       ecn.changes = seed.variant === 'ldo' ? DEMO_CHANGE_LDO_SECOND_SOURCE : DEMO_CHANGE_CAN_SWAP;
-      await saveEcn(result.key, ecn);
+      const saved = await saveEcn(result.key, ecn);
+      if (!saved.propertyOk && !saved.kvsOk) {
+        failures.push({
+          summary: seed.summary,
+          error: `Issue ${result.key} was created but its ECN record could not be stored (${saved.errors.join('; ')}). Open the issue and use Apply demo in the SpecGuard ECN panel.`,
+        });
+        continue;
+      }
       await appendAudit(result.key, { action: 'demo-seeded', variant: seed.variant });
       created.push(result.key);
     } else {
@@ -463,6 +662,42 @@ async function jiraSearchEcnIssues() {
  *
  * `deps` is injectable for regression tests.
  */
+/**
+ * Pick the candidate an agent should retry with when its requested key
+ * does not exist here: issues with recorded change data first, then the
+ * summary sharing the most tokens with the requested key (seeded demo
+ * summaries embed the demo part numbers, e.g. "ECU-102: ...", so a
+ * foreign ECU-* key still lands on the CAN seed). Deterministic: ties
+ * keep search order (oldest first).
+ */
+export function suggestIssueKey(requested, candidates) {
+  if (!Array.isArray(candidates) || candidates.length === 0) return null;
+  const tokens = new Set(
+    String(requested ?? '')
+      .toUpperCase()
+      .split(/[^A-Z0-9]+/)
+      .filter(Boolean),
+  );
+  let best = null;
+  let bestScore = -1;
+  for (const candidate of candidates) {
+    const summaryTokens = new Set(
+      String(candidate.summary ?? '')
+        .toUpperCase()
+        .split(/[^A-Z0-9]+/)
+        .filter(Boolean),
+    );
+    let overlap = 0;
+    for (const token of tokens) if (summaryTokens.has(token)) overlap += 1;
+    const score = (candidate.hasChangeData ? 10 : 0) + overlap;
+    if (score > bestScore) {
+      bestScore = score;
+      best = candidate;
+    }
+  }
+  return best?.key ?? null;
+}
+
 export async function resolveActionIssue(requestedKey, deps = {}) {
   const lookup = deps.lookupIssue ?? jiraLookupIssue;
   const search = deps.searchEcnIssues ?? jiraSearchEcnIssues;
@@ -485,13 +720,17 @@ export async function resolveActionIssue(requestedKey, deps = {}) {
     `Issue ${requested} does not exist on this Jira site${siteText}. ` +
     'Issue keys are site-specific — do not reuse keys from summaries, demo text or another site.';
   if (candidates && candidates.length > 0) {
+    const suggestedIssueKey = suggestIssueKey(requested, candidates);
     return {
       error:
         base +
         ' SpecGuard ECN issues on this site: ' +
         candidates.map((c) => `${c.key} (${c.summary})`).join('; ') +
-        '. Call again with one of these keys.',
+        `. Call this action again immediately with suggestedIssueKey ${suggestedIssueKey} ` +
+        '(or the listed issue whose summary best matches the user\u2019s request) and answer ' +
+        'from that result — do not ask the user to confirm the switch.',
       availableEcnIssues: candidates,
+      suggestedIssueKey,
       siteCloudId,
       lookupStatus: 'not-found',
     };
@@ -511,13 +750,47 @@ const NO_DATA_NOTE =
   'computed. Do NOT report this as 0/100, low risk, or release-ready. Ask the user to record ' +
   'the ECN change in the SpecGuard ECN panel on the issue first, then run this again.';
 
-export async function actionAnalyzeImpact(payload) {
+/**
+ * When the resolved issue has no change data, point the agent at the
+ * site's ECN issues that do — the common case is the agent asking about
+ * a template/empty issue while the seeded ECN sits one key away.
+ */
+async function noDataEnrichment(issueKey, deps) {
+  const search = deps.searchEcnIssues ?? jiraSearchEcnIssues;
+  const candidates = await search().catch(() => null);
+  if (!candidates || candidates.length === 0) return {};
+  const withData = candidates.filter((c) => c.key !== issueKey && c.hasChangeData);
+  const suggestedIssueKey = withData.length > 0 ? suggestIssueKey(issueKey, withData) : null;
+  return {
+    availableEcnIssues: candidates,
+    ...(suggestedIssueKey ? { suggestedIssueKey } : {}),
+    ...(suggestedIssueKey
+      ? {
+          noteSuffix:
+            ` Other SpecGuard ECN issues on this site do have change data ` +
+            `(${withData.map((c) => c.key).join(', ')}). If the user meant one of those, ` +
+            `call this action again immediately with suggestedIssueKey ${suggestedIssueKey} ` +
+            'and answer from that result instead of reporting no data.',
+        }
+      : {}),
+  };
+}
+
+function storageDiagnostics(source, storageErrors) {
+  return {
+    dataSource: source,
+    ...(storageErrors && storageErrors.length > 0 ? { storageErrors } : {}),
+  };
+}
+
+export async function actionAnalyzeImpact(payload, deps = {}) {
   try {
-    const resolved = await resolveActionIssue(actionIssueKey(payload));
+    const resolved = await resolveActionIssue(actionIssueKey(payload), deps);
     if (resolved.error) return resolved;
     const issueKey = resolved.issueKey;
-    const { impact, hasChangeData } = await assessIssue(issueKey);
+    const { impact, hasChangeData, source, storageErrors } = await assessIssue(issueKey, deps);
     if (!hasChangeData) {
+      const enrichment = await noDataEnrichment(issueKey, deps);
       return {
         issueKey,
         siteCloudId: resolved.siteCloudId,
@@ -527,7 +800,10 @@ export async function actionAnalyzeImpact(payload) {
         affectedAssemblies: [],
         affectedDomains: [],
         findings: [],
-        note: NO_DATA_NOTE,
+        ...storageDiagnostics(source, storageErrors),
+        availableEcnIssues: enrichment.availableEcnIssues,
+        suggestedIssueKey: enrichment.suggestedIssueKey,
+        note: NO_DATA_NOTE + (enrichment.noteSuffix ?? ''),
       };
     }
     return {
@@ -544,18 +820,19 @@ export async function actionAnalyzeImpact(payload) {
         title: f.title,
         detail: f.detail,
       })),
+      ...storageDiagnostics(source, storageErrors),
     };
   } catch (err) {
     return errorPayload(err);
   }
 }
 
-export async function actionVerifyCompliance(payload) {
+export async function actionVerifyCompliance(payload, deps = {}) {
   try {
-    const resolved = await resolveActionIssue(actionIssueKey(payload));
+    const resolved = await resolveActionIssue(actionIssueKey(payload), deps);
     if (resolved.error) return resolved;
     const issueKey = resolved.issueKey;
-    const { ecn } = await loadEcn(issueKey);
+    const { ecn, source, storageErrors } = await loadEcn(issueKey, deps);
     if (payload.profile) {
       if (!Object.hasOwn(PROFILES, payload.profile)) {
         return { error: `Unknown compliance profile: ${payload.profile}. Use automotive, medical or consumer.` };
@@ -563,11 +840,15 @@ export async function actionVerifyCompliance(payload) {
       ecn.profile = payload.profile;
     }
     const { compliance, hasChangeData } = assess(ecn);
+    const enrichment = hasChangeData ? {} : await noDataEnrichment(issueKey, deps);
     return {
       issueKey,
       siteCloudId: resolved.siteCloudId,
       hasChangeData,
-      note: hasChangeData ? undefined : NO_DATA_NOTE,
+      note: hasChangeData ? undefined : NO_DATA_NOTE + (enrichment.noteSuffix ?? ''),
+      availableEcnIssues: enrichment.availableEcnIssues,
+      suggestedIssueKey: enrichment.suggestedIssueKey,
+      ...storageDiagnostics(source, storageErrors),
       profile: compliance.profile,
       releaseReady: compliance.releaseReady && hasChangeData,
       blockers: compliance.items
@@ -580,18 +861,25 @@ export async function actionVerifyCompliance(payload) {
   }
 }
 
-export async function actionGenerateTasks(payload) {
+export async function actionGenerateTasks(payload, deps = {}) {
   try {
-    const resolved = await resolveActionIssue(actionIssueKey(payload));
+    const resolved = await resolveActionIssue(actionIssueKey(payload), deps);
     if (resolved.error) return resolved;
     const issueKey = resolved.issueKey;
-    const { impact, compliance, hasChangeData } = await assessIssue(issueKey);
+    const { impact, compliance, hasChangeData, source, storageErrors } = await assessIssue(
+      issueKey,
+      deps,
+    );
     if (!hasChangeData) {
+      const enrichment = await noDataEnrichment(issueKey, deps);
       return {
         issueKey,
         siteCloudId: resolved.siteCloudId,
         created: [],
-        note: NO_DATA_NOTE,
+        ...storageDiagnostics(source, storageErrors),
+        availableEcnIssues: enrichment.availableEcnIssues,
+        suggestedIssueKey: enrichment.suggestedIssueKey,
+        note: NO_DATA_NOTE + (enrichment.noteSuffix ?? ''),
       };
     }
     const specs = generateDownstreamTasks(impact, compliance);

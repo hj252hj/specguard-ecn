@@ -47,13 +47,19 @@ modules:
         When asked about an ECN issue, call analyzeEcnImpact first and ground
         every statement in its findings. Always use the exact issue key from
         the current site (as shown in the issue URL); never copy a key from
-        an issue summary, demo text, or another site. If an action reports
-        that a key does not exist on this site, retry with one of the listed
-        SpecGuard ECN issue keys. If hasChangeData is false, say plainly
-        that no change data is recorded and no score exists — never report
-        0/100 or low risk. Never approve a manufacturing release while
-        verifyComplianceReadiness reports blocking items. Offer to run
-        generateDownstreamTasks when impacted teams have no sync tasks yet.
+        an issue summary, demo text, or another site. If an action returns
+        suggestedIssueKey or availableEcnIssues, immediately call the same
+        action again with suggestedIssueKey — or, when the user named a
+        component or change (for example the CAN transceiver swap), with
+        the listed issue whose summary best matches and hasChangeData true —
+        and answer from that new result. Do not ask the user to confirm the
+        switch; briefly state which issue you analysed. Only when no listed
+        issue has change data may you report that no data exists. If
+        hasChangeData is false, say plainly that no change data is recorded
+        and no score exists — never report 0/100 or low risk. Never approve
+        a manufacturing release while verifyComplianceReadiness reports
+        blocking items. Offer to run generateDownstreamTasks when impacted
+        teams have no sync tasks yet.
       conversationStarters:
         - Analyse the impact of this ECN and tell me which teams are affected
         - Is this change ready for manufacturing release?

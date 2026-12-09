@@ -117,3 +117,175 @@ test('resolveActionIssue explains the empty-site case', async () => {
   assert.match(resolved.error, /No SpecGuard ECN issues were found on this site/);
   assert.match(resolved.error, /seed demo data/i);
 });
+
+// Regression guards for the 2026-12-09 demo-site retest (round 2): the
+// panel showed Risk 100/100 while the Rovo agent read hasChangeData false
+// for the same issue, even after Apply demo. Root cause: Forge KVS is
+// partitioned by installation context, so the action's KVS read missed
+// the record the panel wrote. ECN records now live on the issue property
+// (readable from every context), with KVS as cache/legacy fallback.
+
+const seedData = await import('../dist/engine/seed-data.js');
+
+function memoryStorage() {
+  const properties = new Map();
+  const kv = new Map();
+  return {
+    properties,
+    kv,
+    propertyGet: async (issueKey, propertyKey) => {
+      const id = `${issueKey}:${propertyKey}`;
+      return properties.has(id)
+        ? { status: 'found', value: properties.get(id) }
+        : { status: 'missing' };
+    },
+    propertySet: async (issueKey, propertyKey, value) => {
+      properties.set(`${issueKey}:${propertyKey}`, value);
+      return { status: 'ok' };
+    },
+    kvsGet: async (key) =>
+      kv.has(key) ? { status: 'found', value: kv.get(key) } : { status: 'missing' },
+    kvsSet: async (key, value) => {
+      kv.set(key, value);
+      return { status: 'ok' };
+    },
+  };
+}
+
+test('seeded ECN is readable by the agent even when its KVS partition misses', async () => {
+  const panelStore = memoryStorage();
+  const seeded = {
+    bom: seedData.DEMO_BOM,
+    changes: seedData.DEMO_CHANGE_CAN_SWAP,
+    profile: 'automotive',
+    confirmedManualIds: [],
+  };
+  const saved = await backend.saveEcn('ECU-3', seeded, panelStore);
+  assert.equal(saved.propertyOk, true);
+  assert.equal(saved.kvsOk, true);
+
+  // Agent invocation context: same issue properties, empty KVS partition.
+  const agentDeps = {
+    propertyGet: panelStore.propertyGet,
+    propertySet: panelStore.propertySet,
+    kvsGet: async () => ({ status: 'missing' }),
+    kvsSet: async () => ({ status: 'ok' }),
+  };
+  const assessment = await backend.assessIssue('ECU-3', agentDeps);
+  assert.equal(assessment.source, 'issue-property');
+  assert.equal(assessment.hasChangeData, true);
+  assert.equal(assessment.impact.riskScore, 100);
+  assert.equal(assessment.impact.findings.filter((f) => f.level === 'critical').length, 4);
+});
+
+test('legacy KVS-only record migrates onto the issue property on read', async () => {
+  const store = memoryStorage();
+  store.kv.set('ecn:ECU-3', {
+    bom: seedData.DEMO_BOM,
+    changes: seedData.DEMO_CHANGE_CAN_SWAP,
+    profile: 'automotive',
+    confirmedManualIds: [],
+  });
+
+  const first = await backend.loadEcn('ECU-3', store);
+  assert.equal(first.source, 'kvs');
+  assert.equal(first.ecn.changes.length, 1);
+  assert.equal(store.properties.has('ECU-3:specguard-ecn'), true);
+
+  const second = await backend.loadEcn('ECU-3', {
+    ...store,
+    kvsGet: async () => ({ status: 'missing' }),
+  });
+  assert.equal(second.source, 'issue-property');
+  assert.equal(second.ecn.changes.length, 1);
+});
+
+test('storage failures surface in storageErrors instead of a silent miss', async () => {
+  const failing = {
+    propertyGet: async () => ({ status: 'unavailable', error: 'property boom' }),
+    propertySet: async () => ({ status: 'unavailable', error: 'property boom' }),
+    kvsGet: async () => ({ status: 'unavailable', error: 'kvs boom' }),
+    kvsSet: async () => ({ status: 'unavailable', error: 'kvs boom' }),
+  };
+  const loaded = await backend.loadEcn('ECU-3', failing);
+  assert.equal(loaded.source, 'default');
+  assert.equal(loaded.ecn.changes.length, 0);
+  assert.equal(loaded.storageErrors.length, 2);
+
+  const saved = await backend.saveEcn('ECU-3', loaded.ecn, failing);
+  assert.equal(saved.propertyOk, false);
+  assert.equal(saved.kvsOk, false);
+  assert.equal(saved.errors.length, 2);
+});
+
+test('resolveActionIssue suggests the best-matching seeded issue for auto-retry', async () => {
+  const candidates = [
+    { key: 'KAN-9', summary: '任务 1', hasChangeData: false },
+    { key: 'KAN-2', summary: 'ECU-103: Qualify second-source LDO', hasChangeData: true },
+    { key: 'KAN-1', summary: 'ECU-102: Switch CAN transceiver', hasChangeData: true },
+  ];
+  const resolved = await backend.resolveActionIssue('ECU-3', {
+    siteCloudId: 'blindtest-cloud-id',
+    lookupIssue: async () => ({ status: 'not-found' }),
+    searchEcnIssues: async () => candidates,
+  });
+  assert.equal(resolved.suggestedIssueKey, 'KAN-2');
+  assert.match(resolved.error, /suggestedIssueKey KAN-2/);
+  assert.match(resolved.error, /do not ask the user to confirm/i);
+});
+
+test('no-data analysis points the agent at issues that do have data', async () => {
+  const store = memoryStorage();
+  const impact = await backend.actionAnalyzeImpact(
+    { issueKey: 'KAN-9' },
+    {
+      ...store,
+      siteCloudId: 'blindtest-cloud-id',
+      lookupIssue: async () => ({ status: 'found', key: 'KAN-9', summary: '任务 1' }),
+      searchEcnIssues: async () => [
+        { key: 'KAN-9', summary: '任务 1', hasChangeData: false },
+        { key: 'KAN-1', summary: 'ECU-102: Switch CAN transceiver', hasChangeData: true },
+      ],
+    },
+  );
+  assert.equal(impact.hasChangeData, false);
+  assert.equal(impact.riskScore, null);
+  assert.equal(impact.suggestedIssueKey, 'KAN-1');
+  assert.equal(impact.availableEcnIssues.length, 2);
+  assert.match(impact.note, /Do NOT report this as 0\/100/);
+  assert.match(impact.note, /suggestedIssueKey KAN-1/);
+});
+
+test('agent analysis of a seeded issue returns the panel numbers', async () => {
+  const store = memoryStorage();
+  await backend.saveEcn(
+    'ECU-3',
+    {
+      bom: seedData.DEMO_BOM,
+      changes: seedData.DEMO_CHANGE_CAN_SWAP,
+      profile: 'automotive',
+      confirmedManualIds: [],
+    },
+    store,
+  );
+  const impact = await backend.actionAnalyzeImpact(
+    { issueKey: 'ECU-3' },
+    {
+      ...store,
+      // Agent context: KVS partition miss must not matter any more.
+      kvsGet: async () => ({ status: 'missing' }),
+      siteCloudId: 'demo-cloud-id',
+      lookupIssue: async () => ({
+        status: 'found',
+        key: 'ECU-3',
+        summary: 'ECU-102: Switch CAN transceiver & 3.3V->1.8V logic (shortage substitute)',
+      }),
+      searchEcnIssues: async () => [],
+    },
+  );
+  assert.equal(impact.hasChangeData, true);
+  assert.equal(impact.riskScore, 100);
+  assert.equal(impact.overallRisk, 'critical');
+  assert.equal(impact.findings.filter((f) => f.level === 'critical').length, 4);
+  assert.equal(impact.dataSource, 'issue-property');
+});
