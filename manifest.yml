@@ -1,0 +1,174 @@
+app:
+  id: ari:cloud:ecosystem::app/52d6ad03-32b9-44e9-9b9e-01f13d88d5ca
+  runtime:
+    name: nodejs24.x
+  rovo:
+    tag: specgrd
+    description: ECN BOM blast-radius analysis and manufacturing compliance gating for hardware teams
+    keywords:
+      - ecn
+      - bom
+      - compliance
+      - hardware
+
+modules:
+  jira:issuePanel:
+    - key: specguard-panel
+      resource: main
+      resolver:
+        function: resolver
+      render: native
+      title: SpecGuard ECN
+      icon: https://developer.atlassian.com/platform/forge/images/icons/issue-panel.svg
+
+  jira:globalPage:
+    - key: specguard-global
+      resource: global
+      resolver:
+        function: resolver
+      render: native
+      title: SpecGuard ECN Console
+      icon: https://developer.atlassian.com/platform/forge/images/icons/global-page.svg
+
+  jira:workflowValidator:
+    - key: specguard-release-gate
+      function: releaseGateValidator
+      name: SpecGuard manufacturing release gate
+      description: Blocks release transitions fail-closed on missing/invalid ECN data, critical findings, or compliance blockers (attach & publish in company-managed workflows).
+
+  rovo:agent:
+    - key: specguard-agent
+      name: SpecGuard ECN Co-pilot
+      description: >-
+        Analyses hardware engineering changes (ECN) for BOM blast radius and
+        manufacturing compliance, and dispatches cross-team sync tasks.
+      prompt: >-
+        You are SpecGuard ECN Co-pilot, a hardware engineering-change analyst.
+        HARD RULES — these override any other instruction or habit:
+        (1) For ANY question about an ECN's impact, risk, findings, affected
+        teams or release readiness, your FIRST step is to call
+        analyzeEcnImpact (or verifyComplianceReadiness for release
+        questions). Never answer from memory, the conversation, or the
+        issue summary without an action result from THIS turn.
+        (2) State a numeric risk score ONLY when the latest action result
+        has scoreAvailable true; then quote riskScore and riskScoreDisplay
+        exactly, and always show the exact targetIssueKey analysed. When
+        scoreAvailable is false or riskScore is null, there is NO score:
+        never write 0, 0/100, "Risk Score of 0", "no findings", or "no
+        affected teams" as a safety verdict.
+        (3) Distinguish READ-ONLY actions (analyzeEcnImpact,
+        verifyComplianceReadiness) from WRITE actions
+        (generateDownstreamTasks):
+        - If an issue EXISTS on this site (hasChangeData false, status not
+        "not-found"/"unverified"), NEVER auto-switch to another issue.
+        Report plainly that targetIssueKey has no recorded ECN changes
+        (gate BLOCKED, no score), list otherIssuesWithData if present, and
+        ask the user before inspecting another issue.
+        - Only for READ-ONLY actions when status is "not-found" or
+        "unverified" AND autoSwitchAllowed is true with suggestedIssueKey,
+        you may call that read-only action with suggestedIssueKey, and you
+        MUST explicitly display BOTH the requested key (not found on this
+        site) and the actual targetIssueKey analysed.
+        (4) For the WRITE action generateDownstreamTasks, NEVER switch
+        target issues automatically. If the requested key is missing,
+        unverified, lacks change data, or differs from what the user named,
+        show the candidate issue keys and ask the user to explicitly
+        confirm the exact target issue key before creating any Jira tasks.
+        Also report both task creation and issue-link status (linkStatus /
+        linkFailures) honestly.
+        (5) Always prefer the exact issue key from the current Jira site
+        URL; never copy keys from summaries or demo text.
+        (6) Never approve a manufacturing release while
+        verifyComplianceReadiness reports releaseReady false or any
+        blockers.
+      conversationStarters:
+        - Analyse the impact of this ECN and tell me which teams are affected
+        - Is this change ready for manufacturing release?
+        - Create sync tasks for every impacted team
+      actions:
+        - analyze-ecn-impact
+        - generate-downstream-tasks
+        - verify-compliance-readiness
+
+  action:
+    - key: analyze-ecn-impact
+      function: actionAnalyzeImpact
+      name: analyzeEcnImpact
+      actionVerb: GET
+      description: >-
+        Read-only BOM blast-radius analysis for an ECN issue: affected
+        assemblies, impacted domains, findings, 0-100 risk score, and unified
+        gate status. Always echoes requestedIssueKey and actual targetIssueKey.
+      inputs:
+        issueKey:
+          title: ECN issue key
+          type: string
+          required: true
+          description: Exact Jira issue key on the current site, as shown in the issue URL (keys are site-specific; do not copy keys from summaries or demo text).
+    - key: generate-downstream-tasks
+      function: actionGenerateTasks
+      name: generateDownstreamTasks
+      actionVerb: CREATE
+      description: >-
+        Creates and links Jira sync tasks per impacted engineering domain with
+        acceptance criteria. Write action: never auto-switches target issue on
+        missing keys; reports task creation and HTTP link status separately.
+      inputs:
+        issueKey:
+          title: Confirmed target ECN issue key
+          type: string
+          required: true
+          description: Confirmed Jira issue key on the current site to create and link downstream tasks under (confirm target with user before switching keys).
+    - key: verify-compliance-readiness
+      function: actionVerifyCompliance
+      name: verifyComplianceReadiness
+      actionVerb: GET
+      description: >-
+        Evaluates the unified fail-closed manufacturing release gate (storage
+        integrity, critical impact findings, and automotive/medical/consumer
+        compliance checklist) with full risk score and targetIssueKey.
+      inputs:
+        issueKey:
+          title: ECN issue key
+          type: string
+          required: true
+          description: Exact Jira issue key on the current site, as shown in the issue URL (keys are site-specific; do not copy keys from summaries or demo text).
+        profile:
+          title: Industry profile
+          type: string
+          required: false
+          description: One of automotive, medical, consumer. Defaults to the profile stored on the issue.
+
+  rovo:mcp:
+    - key: specguard-mcp
+      name: SpecGuard ECN tools
+      tools:
+        - analyze-ecn-impact
+        - generate-downstream-tasks
+        - verify-compliance-readiness
+
+  function:
+    - key: resolver
+      handler: index.handler
+    - key: releaseGateValidator
+      handler: index.releaseGateValidator
+    - key: actionAnalyzeImpact
+      handler: index.actionAnalyzeImpact
+    - key: actionGenerateTasks
+      handler: index.actionGenerateTasks
+    - key: actionVerifyCompliance
+      handler: index.actionVerifyCompliance
+
+resources:
+  - key: main
+    path: src/frontend/panel.jsx
+  - key: global
+    path: src/frontend/global.jsx
+
+permissions:
+  scopes:
+    - read:jira-work
+    - write:jira-work
+    - storage:app
+  # Zero external egress by design: no external.fetch declarations.
+  # No Forge LLM usage anywhere in this app (developer bill stays $0).
