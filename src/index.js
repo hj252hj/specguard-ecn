@@ -71,9 +71,20 @@ function errText(err) {
  * and echoes the same facts in a `diagnostics` field so a retest can
  * read the evidence straight from the payload.
  */
+/**
+ * Build marker echoed in every action payload's `diagnostics` and in
+ * every structured log line. Round 5 (2026-12-09): the round-4
+ * retest payload carried no diagnostics at all, which proved the
+ * demo site was being served by a stale development installation
+ * (v2.3.0) while production already had v2.4.0. The build tag lets
+ * any future retest prove from the payload alone which code served
+ * the answer. Bump this on every Rovo-affecting change.
+ */
+export const BUILD_TAG = 'r5-2026-12-09';
+
 function logAction(action, fields) {
   try {
-    console.log(JSON.stringify({ specguard: action, ...fields }));
+    console.log(JSON.stringify({ specguard: action, build: BUILD_TAG, ...fields }));
   } catch {
     // Logging must never break an action.
   }
@@ -306,7 +317,10 @@ export async function assessIssue(issueKey, deps = {}) {
 }
 
 function errorPayload(err) {
-  return { error: err instanceof Error ? err.message : String(err) };
+  return {
+    error: err instanceof Error ? err.message : String(err),
+    diagnostics: { build: BUILD_TAG, branch: 'action-error' },
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -810,6 +824,7 @@ export async function resolveActionIssue(requestedKey, deps = {}) {
       siteCloudId,
       lookupStatus: 'not-found',
       diagnostics: {
+        build: BUILD_TAG,
         requestedIssueKey: requested,
         lookupStatus: 'not-found',
         branch: 'not-found-no-score',
@@ -908,6 +923,7 @@ export async function resolveActionIssue(requestedKey, deps = {}) {
     siteCloudId,
     lookupStatus: 'unverified',
     diagnostics: {
+      build: BUILD_TAG,
       requestedIssueKey: requested,
       lookupStatus: 'unavailable',
       lookupError: found.error ?? null,
@@ -1011,7 +1027,7 @@ export async function actionAnalyzeImpact(payload, deps = {}) {
         affectedAssemblies: null,
         affectedDomains: null,
         findings: null,
-        diagnostics: { requestedIssueKey, lookupStatus: resolved.lookupStatus, branch: 'no-data' },
+        diagnostics: { build: BUILD_TAG, requestedIssueKey, lookupStatus: resolved.lookupStatus, branch: 'no-data' },
         ...storageDiagnostics(source, storageErrors),
         availableEcnIssues: enrichment.availableEcnIssues,
         suggestedIssueKey: enrichment.suggestedIssueKey,
@@ -1033,7 +1049,7 @@ export async function actionAnalyzeImpact(payload, deps = {}) {
       riskScoreDisplay: `${impact.riskScore}/100`,
       overallRisk: impact.overallRisk,
       riskScore: impact.riskScore,
-      diagnostics: { requestedIssueKey, lookupStatus: resolved.lookupStatus, branch: 'scored' },
+      diagnostics: { build: BUILD_TAG, requestedIssueKey, lookupStatus: resolved.lookupStatus, branch: 'scored' },
       affectedAssemblies: impact.affectedAssemblyIds,
       affectedDomains: impact.affectedDomains,
       findings: impact.findings.map((f) => ({
@@ -1072,7 +1088,7 @@ export async function actionVerifyCompliance(payload, deps = {}) {
       siteCloudId: resolved.siteCloudId,
       hasChangeData,
       ...(hasChangeData ? { scoreAvailable: true } : NO_SCORE_FIELDS),
-      diagnostics: { lookupStatus: resolved.lookupStatus, branch: hasChangeData ? 'scored' : 'no-data' },
+      diagnostics: { build: BUILD_TAG, lookupStatus: resolved.lookupStatus, branch: hasChangeData ? 'scored' : 'no-data' },
       note: hasChangeData ? undefined : NO_DATA_NOTE + (enrichment.noteSuffix ?? ''),
       availableEcnIssues: enrichment.availableEcnIssues,
       suggestedIssueKey: enrichment.suggestedIssueKey,
@@ -1109,7 +1125,7 @@ export async function actionGenerateTasks(payload, deps = {}) {
         siteCloudId: resolved.siteCloudId,
         created: [],
         ...NO_SCORE_FIELDS,
-        diagnostics: { lookupStatus: resolved.lookupStatus, branch: 'no-data' },
+        diagnostics: { build: BUILD_TAG, lookupStatus: resolved.lookupStatus, branch: 'no-data' },
         ...storageDiagnostics(source, storageErrors),
         availableEcnIssues: enrichment.availableEcnIssues,
         suggestedIssueKey: enrichment.suggestedIssueKey,

@@ -155,6 +155,20 @@ test('analyze on an unverified key returns no score and no empty arrays', async 
   assert.equal(result.findings, null);
   assert.equal(result.affectedDomains, null);
   assert.equal(result.suggestedIssueKey, 'ECU-3');
+  // Round-5: payload must prove which code served it. The round-4
+  // retest hit a stale dev installation whose payload had no
+  // diagnostics at all; build echo makes that impossible to miss.
+  assert.equal(result.diagnostics.build, backend.BUILD_TAG);
+  assert.equal(result.diagnostics.branch, 'unverified-no-score');
+});
+
+test('classifyJiraIssueLookup maps real nonexistent-key responses to not-found', () => {
+  // Jira REST GET /issue/XXX-999 (project XXX absent) answers 404
+  // "Issue does not exist or you do not have permission to see it."
+  assert.equal(backend.classifyJiraIssueLookup(404, 'Issue does not exist'), 'not-found');
+  assert.equal(backend.classifyJiraIssueLookup(400, "The value 'XXX-999' does not exist"), 'not-found');
+  assert.equal(backend.classifyJiraIssueLookup(500, 'Internal error'), 'unavailable');
+  assert.equal(backend.classifyJiraIssueLookup(null, 'fetch failed'), 'unavailable');
 });
 
 test('analyze no-data payload uses null, never empty arrays', async () => {

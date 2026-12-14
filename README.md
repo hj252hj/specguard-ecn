@@ -24,8 +24,9 @@ it until a production run is scrapped.
 3. **Cross-team dispatch** — the SpecGuard ECN Co-pilot (Rovo agent + MCP
    tools) creates linked sync tasks with acceptance criteria for every
    impacted team.
-4. **Audit trail** — every sign-off and state change is recorded in Forge
-   KVS on the issue.
+4. **Audit trail** — every sign-off and state change is recorded on the
+   issue (Jira issue property, mirrored to Forge KVS), so the panel,
+   the workflow validator and the Rovo agent all read the same record.
 
 All analysis runs on Atlassian (Runs on Atlassian, zero data egress).
 No Forge LLM is used anywhere; AI reasoning is provided by Rovo, whose
@@ -83,5 +84,6 @@ Layout:
 
 ## Status
 
-Codegeist 2026 submission in progress. Personal hard deadline:
+Submitted to Codegeist 2026 (editable until the official close).
+39 unit tests pass (`npm test`). Personal hard deadline:
 2026-12-21 22:00 (UTC+8); official deadline 2026-12-23 04:00 (UTC+8).
