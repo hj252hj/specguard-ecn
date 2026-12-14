@@ -47,8 +47,10 @@ credits are billed to the installing site, keeping the developer bill $0.
 4. Open Rovo Chat, pick **SpecGuard ECN Co-pilot**, and ask it to analyse
    the impact and dispatch sync tasks.
 5. Confirm the manual checklist items (ASIL, PPAP, CISPR 25) in the panel
-   and watch the gate state update. The LDO second-source demo shows a
-   change that passes with layout actions only.
+   and watch the gate state update. The LDO second-source demo has no
+   critical findings: switch Industry profile to Consumer/IoT and confirm
+   the manual item to see READY (under the default Automotive profile it
+   stays BLOCKED because the baseline BOM EEPROM lacks AEC-Q100).
 
 ### Attaching the release-gate validator
 
