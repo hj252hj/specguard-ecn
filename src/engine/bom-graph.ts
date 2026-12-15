@@ -81,6 +81,58 @@ function finding(
  * (stale storage, hand-edited data, partial writes) are dropped instead of
  * crashing the assessment — callers surface the drop via `droppedIds`.
  */
+const VALID_TEMP_GRADES = new Set(['commercial', 'industrial', 'automotive']);
+const VALID_LIFECYCLES = new Set(['active', 'nrnd', 'eol']);
+
+function isValidPartialAttrs(raw: unknown): raw is Partial<Component['attrs']> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false;
+  for (const [key, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (v === undefined) continue;
+    switch (key) {
+      case 'logicVoltage':
+        if (!(v === null || (typeof v === 'number' && Number.isFinite(v) && v > 0))) return false;
+        break;
+      case 'supplyRange':
+        if (
+          !(
+            v === null ||
+            (Array.isArray(v) &&
+              v.length === 2 &&
+              typeof v[0] === 'number' &&
+              typeof v[1] === 'number' &&
+              Number.isFinite(v[0]) &&
+              Number.isFinite(v[1]) &&
+              v[0] <= v[1])
+          )
+        ) {
+          return false;
+        }
+        break;
+      case 'tempGrade':
+        if (typeof v !== 'string' || !VALID_TEMP_GRADES.has(v)) return false;
+        break;
+      case 'aecQ100':
+      case 'rohs':
+      case 'reach':
+        if (typeof v !== 'boolean') return false;
+        break;
+      case 'lifecycle':
+        if (typeof v !== 'string' || !VALID_LIFECYCLES.has(v)) return false;
+        break;
+      case 'packageCode':
+        if (typeof v !== 'string' || v.trim().length === 0) return false;
+        break;
+      case 'busAddresses':
+      case 'interfaces':
+        if (!Array.isArray(v) || !v.every((x) => typeof x === 'string')) return false;
+        break;
+      default:
+        return false;
+    }
+  }
+  return true;
+}
+
 export function sanitizeChanges(
   model: BomModel,
   changes: unknown,
@@ -92,7 +144,7 @@ export function sanitizeChanges(
   for (const raw of changes) {
     const entry = raw as Partial<ComponentChange> | null;
     const id = typeof entry?.componentId === 'string' ? entry.componentId : '';
-    if (!id || !known.has(id) || typeof entry?.newAttrs !== 'object' || entry.newAttrs === null) {
+    if (!id || !known.has(id) || !isValidPartialAttrs(entry?.newAttrs)) {
       droppedIds.push(id || '(missing id)');
       continue;
     }

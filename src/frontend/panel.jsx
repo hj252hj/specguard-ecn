@@ -25,17 +25,52 @@ const DOMAIN_LABEL = {
 };
 const LEVEL_ORDER = { critical: 0, major: 1, minor: 2 };
 
-function riskBand(score) {
+const DEFAULT_ROLE_LABELS = {
+  'emc-regulatory': 'EMC / RF Regulatory Engineer',
+  'functional-safety': 'Functional Safety Engineer (ISO 26262)',
+  'quality-regulatory': 'Quality & Regulatory Assurance Lead',
+  'compliance-lead': 'Chief Compliance Officer / Project Admin',
+};
+
+const DEFAULT_RULE_ROLES = {
+  'iso26262-asil': ['functional-safety', 'compliance-lead'],
+  ppap: ['quality-regulatory', 'compliance-lead'],
+  'emc-cispr25': ['emc-regulatory', 'compliance-lead'],
+  'iec60601-safety': ['quality-regulatory', 'compliance-lead'],
+  'iso14971-risk': ['quality-regulatory', 'compliance-lead'],
+  'dhf-traceability': ['quality-regulatory', 'compliance-lead'],
+  'fcc-ce': ['emc-regulatory', 'compliance-lead'],
+  'battery-un383': ['quality-regulatory', 'emc-regulatory', 'compliance-lead'],
+};
+
+function riskBand(score, scoreTrusted) {
+  if (!scoreTrusted) return { label: 'Not assessed', appearance: 'default' };
   if (score >= 75) return { label: 'Severe release risk', appearance: 'removed' };
   if (score >= 40) return { label: 'Elevated release risk', appearance: 'inprogress' };
   if (score > 0) return { label: 'Low release risk', appearance: 'default' };
-  return { label: 'No release risk detected', appearance: 'success' };
+  return { label: 'Minimal impact risk', appearance: 'default' };
+}
+
+function formatAuditEntry(entry) {
+  const parts = [`${entry.at} — ${entry.action}`];
+  if (entry.variant) parts.push(`scenario=${entry.variant}`);
+  if (entry.profile) parts.push(`profile=${entry.profile}`);
+  if (entry.ruleId) parts.push(`rule=${entry.ruleId}`);
+  if (entry.approverRole) parts.push(`role=${entry.approverRole}`);
+  if (entry.changeRevision) parts.push(`rev=#${entry.changeRevision}`);
+  if (entry.invalidatedSignoffs) parts.push(`invalidated=${entry.invalidatedSignoffs}`);
+  if (Array.isArray(entry.tasks) && entry.tasks.length > 0) {
+    parts.push(`tasks=${entry.tasks.join(',')}`);
+  }
+  if (entry.by) parts.push(`by=${entry.by}`);
+  return parts.join(' · ');
 }
 
 function App() {
   const [data, setData] = useState(null);
   const [loadError, setLoadError] = useState(null);
   const [actionError, setActionError] = useState(null);
+  const [approverRole, setApproverRole] = useState('');
   const [busy, setBusy] = useState(false);
 
   const load = async () => {
@@ -65,7 +100,11 @@ function App() {
         setActionError(result.error);
         return;
       }
-      setData((prev) => ({ ...prev, ...result }));
+      setData((prev) => ({
+        ...prev,
+        ...result,
+        storageWarning: result.storageWarning ?? null,
+      }));
     } catch (err) {
       setActionError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -79,8 +118,8 @@ function App() {
         <SectionMessage appearance="error" title="SpecGuard assessment failed to load">
           <Text>{loadError}</Text>
           <Text>
-            The release gate stays closed while the panel cannot load. Retry, and if the error
-            persists, check the app logs (forge logs) for this issue.
+            The release gate stays closed (fail-closed) while the panel cannot load. Retry, and if
+            the error persists, check the app logs (forge logs) for this issue.
           </Text>
         </SectionMessage>
         <Button appearance="primary" onClick={load}>
@@ -93,10 +132,27 @@ function App() {
   if (!data) return <Text>Loading SpecGuard assessment…</Text>;
 
   const { impact, compliance, ecn } = data;
+  const storageErrors = data.storageErrors ?? [];
+  const integrityErrors = data.integrityErrors ?? [];
+  const droppedChangeIds = data.droppedChangeIds ?? [];
   const hasChangeData = data.hasChangeData ?? (ecn.changes?.length ?? 0) > 0;
   const criticalFindings = impact.findings.filter((f) => f.level === 'critical');
-  const blocked = !hasChangeData || !compliance.releaseReady || criticalFindings.length > 0;
-  const band = riskBand(impact.riskScore);
+
+  const gate = data.gate;
+  const scoreTrusted = gate
+    ? gate.scoreTrusted
+    : hasChangeData &&
+      storageErrors.length === 0 &&
+      integrityErrors.length === 0 &&
+      droppedChangeIds.length === 0;
+  const blocked = gate
+    ? gate.blocked
+    : !scoreTrusted || !compliance.releaseReady || criticalFindings.length > 0;
+  const band = riskBand(impact.riskScore, scoreTrusted);
+
+  const roleLabels = data.approverRoles ?? DEFAULT_ROLE_LABELS;
+  const manualRuleRoles = data.manualRuleRoles ?? DEFAULT_RULE_ROLES;
+  const signoffByRule = new Map((ecn.manualSignoffs ?? []).map((s) => [s.ruleId, s]));
 
   const componentById = new Map((ecn.bom?.components ?? []).map((c) => [c.id, c]));
   const assemblyById = new Map((ecn.bom?.assemblies ?? []).map((a) => [a.id, a]));
@@ -110,12 +166,18 @@ function App() {
     .map((id) => assemblyById.get(id)?.name ?? id)
     .join(' → ');
 
-  const blockingReasons = [];
-  if (!hasChangeData) blockingReasons.push('no component changes recorded on this issue yet');
+  const fallbackReasons = [];
+  if (storageErrors.length > 0) fallbackReasons.push(`storage error (${storageErrors.join('; ')})`);
+  if (integrityErrors.length > 0)
+    fallbackReasons.push(`record integrity error (${integrityErrors.join('; ')})`);
+  if (droppedChangeIds.length > 0)
+    fallbackReasons.push(`${droppedChangeIds.length} invalid/unknown change entry(s) dropped`);
+  if (!hasChangeData) fallbackReasons.push('no component changes recorded on this issue yet');
   if (criticalFindings.length > 0)
-    blockingReasons.push(`${criticalFindings.length} critical impact finding(s) open`);
+    fallbackReasons.push(`${criticalFindings.length} critical impact finding(s) open`);
   if (!compliance.releaseReady)
-    blockingReasons.push(`${compliance.blockingItemIds.length} compliance item(s) blocking release`);
+    fallbackReasons.push(`${compliance.blockingItemIds.length} compliance item(s) blocking release`);
+  const blockingReasons = gate?.blockingReasons ?? fallbackReasons;
 
   const findingsByDomain = [...impact.findings].sort(
     (a, b) =>
@@ -130,36 +192,51 @@ function App() {
         <Lozenge appearance={blocked ? 'removed' : 'success'}>
           {blocked ? 'BLOCKED' : 'READY'}
         </Lozenge>
-        <Badge>{`Risk ${impact.riskScore}/100`}</Badge>
+        <Badge>{scoreTrusted ? `Risk ${impact.riskScore}/100` : 'Risk N/A'}</Badge>
         <Lozenge appearance={band.appearance}>{band.label}</Lozenge>
       </Inline>
       <Text>
         {blocked
-          ? `Release is blocked because ${blockingReasons.join('; ')}. The workflow validator enforces the same gate on release transitions.`
-          : 'All impact findings are non-critical and every compliance item passes or is signed off. This ECN may proceed to Approved for Manufacturing.'}
+          ? `Release is blocked because ${blockingReasons.join('; ')}. When attached to a company-managed workflow transition, the validator enforces this exact fail-closed gate.`
+          : 'All impact findings are non-critical, storage/integrity checks passed, and every required compliance item passes or is signed off for this change revision. This ECN may proceed to Approved for Manufacturing.'}
+      </Text>
+      <Text>
+        Reference BOM (preset prototype dataset): Automotive ECU main board Rev B (includes baseline
+        NRND EEPROM CAT24C256WI-GT3).
       </Text>
 
       {actionError && (
-        <SectionMessage appearance="error" title="Action failed">
+        <SectionMessage appearance="error" title="Action blocked">
           <Text>{actionError}</Text>
         </SectionMessage>
       )}
 
-      {!hasChangeData && (
-        <SectionMessage appearance="information" title="No change data on this issue yet">
+      {data.storageWarning && (
+        <SectionMessage appearance="warning" title="Storage / audit cache warning">
+          <Text>{data.storageWarning}</Text>
+        </SectionMessage>
+      )}
+
+      {(storageErrors.length > 0 || integrityErrors.length > 0) && (
+        <SectionMessage appearance="error" title="Storage or record integrity error (gate fail-closed)">
+          <Text>{[...storageErrors, ...integrityErrors].join(' | ')}</Text>
+        </SectionMessage>
+      )}
+
+      {droppedChangeIds.length > 0 && (
+        <SectionMessage appearance="error" title="Invalid component changes dropped (gate fail-closed)">
           <Text>
-            This issue has no recorded component changes, so there is no blast radius to evaluate
-            and the release gate stays blocked. Apply one of the demo changes below (or record the
-            real ECN change) to run the analysis. The compliance checklist still evaluates the
-            baseline BOM.
+            {`Malformed or unknown component change entries were dropped (${droppedChangeIds.join(', ')}). The release gate stays blocked until a clean ECN scenario is applied.`}
           </Text>
         </SectionMessage>
       )}
 
-      {(data.droppedChangeIds ?? []).length > 0 && (
-        <SectionMessage appearance="warning" title="Some stored changes were ignored">
+      {!hasChangeData && (
+        <SectionMessage appearance="information" title="No ECN scenario applied on this issue yet">
           <Text>
-            {`Change entries for unknown components were dropped during evaluation: ${data.droppedChangeIds.join(', ')}. Re-record those changes against the current BOM.`}
+            No component changes are recorded on this issue yet, so risk is Not assessed (Risk N/A)
+            and the release gate stays BLOCKED. Apply one of the preset ECU ECN scenarios below to
+            evaluate blast radius and compliance gating against the reference ECU BOM.
           </Text>
         </SectionMessage>
       )}
@@ -178,11 +255,17 @@ function App() {
       </Inline>
 
       <Inline space="space.100">
-        <Button isDisabled={busy} onClick={() => act(() => invoke('applyDemoChange', { variant: 'can' }))}>
-          Apply demo: CAN transceiver swap
+        <Button
+          isDisabled={busy}
+          onClick={() => act(() => invoke('applyDemoChange', { variant: 'can' }))}
+        >
+          Apply preset: CAN transceiver swap
         </Button>
-        <Button isDisabled={busy} onClick={() => act(() => invoke('applyDemoChange', { variant: 'ldo' }))}>
-          Apply demo: LDO second-source
+        <Button
+          isDisabled={busy}
+          onClick={() => act(() => invoke('applyDemoChange', { variant: 'ldo' }))}
+        >
+          Apply preset: LDO second-source
         </Button>
       </Inline>
 
@@ -190,7 +273,7 @@ function App() {
         <Stack space="space.100">
           <Heading size="small">Blast radius</Heading>
           <Text>
-            {`${impact.changedComponentIds.length} component(s) changed · ${impact.affectedAssemblyIds.length} assembl${impact.affectedAssemblyIds.length === 1 ? 'y' : 'ies'} affected · ${impact.affectedDomains.length} engineering domain(s) impacted · ${impact.findings.length} finding(s) (${criticalFindings.length} critical)`}
+            {`Change rev #${ecn.changeRevision ?? 1} (${ecn.changeFingerprint ?? 'unversioned'}) · ${impact.changedComponentIds.length} component(s) changed · ${impact.affectedAssemblyIds.length} assembl${impact.affectedAssemblyIds.length === 1 ? 'y' : 'ies'} affected · ${impact.affectedDomains.length} engineering domain(s) impacted · ${impact.findings.length} finding(s) (${criticalFindings.length} critical)`}
           </Text>
           {affectedAssemblies && <Text>{`Affected assemblies: ${affectedAssemblies}`}</Text>}
           <Inline space="space.100" alignBlock="center">
@@ -217,7 +300,9 @@ function App() {
       )}
 
       <Heading size="small">Impact findings</Heading>
-      {impact.findings.length === 0 && <Text>No changes recorded yet. Apply a demo change or record an ECN change to run the analysis.</Text>}
+      {impact.findings.length === 0 && (
+        <Text>No ECN scenario applied yet. Apply a preset scenario above to compute impact findings.</Text>
+      )}
       {findingsByDomain.map((f) => (
         <Box key={f.id} padding="space.100">
           <Inline space="space.100" alignBlock="center">
@@ -231,30 +316,89 @@ function App() {
 
       <Heading size="small">Compliance checklist</Heading>
       <Text>
-        {`${compliance.items.filter((i) => i.status === 'pass').length}/${compliance.items.length} items passing · ${compliance.blockingItemIds.length} blocking`}
+        {`${compliance.items.filter((i) => i.status === 'pass').length}/${compliance.items.length} items passing · ${compliance.blockingItemIds.length} blocking · Sign-offs bind to current change revision and invalidate automatically when the ECN changes.`}
       </Text>
-      {compliance.items.map((item) => (
-        <Box key={item.id} padding="space.100">
-          <Inline space="space.100" alignBlock="center">
-            <Lozenge appearance={STATUS_APPEARANCE[item.status]}>{item.status.toUpperCase()}</Lozenge>
-            <Text>{item.label}</Text>
-            {item.status === 'manual' && (
-              <Button
-                isDisabled={busy}
-                onClick={() => act(() => invoke('confirmManualItem', { ruleId: item.ruleId }))}
-              >
-                Confirm sign-off
-              </Button>
+      <Inline space="space.100" alignBlock="center">
+        <Text>Your discipline (self-declared):</Text>
+        <Select
+          options={[
+            { label: 'Select your discipline (recorded in audit trail)…', value: '' },
+            { label: 'EMC / RF Regulatory Engineer (CISPR 25, FCC/CE)', value: 'emc-regulatory' },
+            { label: 'Functional Safety Engineer (ISO 26262 ASIL)', value: 'functional-safety' },
+            {
+              label: 'Quality & Regulatory Assurance Lead (PPAP, IEC 60601, ISO 14971, DHF, UN38.3)',
+              value: 'quality-regulatory',
+            },
+            {
+              label: 'Chief Compliance Officer / Project Admin (Requires Jira Project Admin)',
+              value: 'compliance-lead',
+            },
+          ]}
+          value={approverRole}
+          onChange={(v) => setApproverRole(v?.value ?? '')}
+        />
+      </Inline>
+      {compliance.items.map((item) => {
+        const signoff = signoffByRule.get(item.ruleId);
+        const allowedRoles = (manualRuleRoles[item.ruleId] ?? [])
+          .map((r) => roleLabels[r] ?? r)
+          .join(' or ');
+        return (
+          <Box key={item.id} padding="space.100">
+            <Inline space="space.100" alignBlock="center">
+              <Lozenge appearance={STATUS_APPEARANCE[item.status]}>{item.status.toUpperCase()}</Lozenge>
+              <Text>{item.label}</Text>
+              {item.status === 'manual' && (
+                <Button
+                  isDisabled={busy || !hasChangeData}
+                  onClick={() =>
+                    act(() =>
+                      invoke('confirmManualItem', {
+                        ruleId: item.ruleId,
+                        approverRole,
+                      }),
+                    )
+                  }
+                >
+                  Confirm sign-off
+                </Button>
+              )}
+              {item.status === 'pass' && signoff && (
+                <Button
+                  isDisabled={busy}
+                  onClick={() =>
+                    act(() =>
+                      invoke('confirmManualItem', {
+                        ruleId: item.ruleId,
+                        revoke: true,
+                      }),
+                    )
+                  }
+                >
+                  Revoke sign-off
+                </Button>
+              )}
+            </Inline>
+            <Text>{item.detail}</Text>
+            {item.status === 'manual' && allowedRoles && (
+              <Text>{`Suggested discipline: ${allowedRoles}. Your role is self-declared and recorded in the audit trail; Jira Edit + Transition/Resolve permission is verified.`}</Text>
             )}
-          </Inline>
-          <Text>{item.detail}</Text>
-        </Box>
-      ))}
+            {item.status === 'pass' && signoff && (
+              <Text>
+                {`Signed off on rev #${signoff.changeRevision} (${signoff.changeFingerprint}) by ${signoff.accountId} as self-declared ${signoff.approverRoleLabel}.`}
+              </Text>
+            )}
+          </Box>
+        );
+      })}
 
       <Heading size="small">Audit trail</Heading>
+      <Text>
+        {`Best-effort rolling operational log (retains latest ${data.auditCap ?? 50} events on this issue property).`}
+      </Text>
       {(data.audit ?? []).length === 0 && <Text>No audit entries yet.</Text>}
       {(data.audit ?? []).map((entry, i) => (
-        <Text key={i}>{`${entry.at} — ${entry.action}${entry.ruleId ? ` (${entry.ruleId})` : ''}`}</Text>
+        <Text key={i}>{formatAuditEntry(entry)}</Text>
       ))}
     </Stack>
   );

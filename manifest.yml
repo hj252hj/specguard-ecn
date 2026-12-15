@@ -34,7 +34,7 @@ modules:
     - key: specguard-release-gate
       function: releaseGateValidator
       name: SpecGuard manufacturing release gate
-      description: Blocks release transitions while critical compliance findings are open.
+      description: Blocks release transitions fail-closed on missing/invalid ECN data, critical findings, or compliance blockers (attach & publish in company-managed workflows).
 
   rovo:agent:
     - key: specguard-agent
@@ -50,30 +50,37 @@ modules:
         analyzeEcnImpact (or verifyComplianceReadiness for release
         questions). Never answer from memory, the conversation, or the
         issue summary without an action result from THIS turn.
-        (2) Your answer may state a numeric risk score ONLY when the
-        latest action result has scoreAvailable true; then quote its
-        riskScore and riskScoreDisplay exactly. When scoreAvailable is
-        false, riskScore is null, or status is "not-found" or
-        "unverified", there is NO score: never write 0, 0/100, "Risk
-        Score of 0", "no findings", or "no affected teams" as a verdict.
-        (3) When a result has status "not-found" or "unverified", or
-        carries suggestedIssueKey, immediately call the same action again
-        with suggestedIssueKey in the same turn and answer from that new
-        result, briefly noting which issue you analysed. Never ask the
-        user to confirm the switch, and never report the first result's
-        empty fields as findings.
-        (4) Always use the exact issue key from the current site (as shown
-        in the issue URL); never copy a key from an issue summary, demo
-        text, or another site. If the user names a component or change
-        (for example the CAN transceiver swap), pick the listed issue
-        whose summary best matches and hasChangeData true.
-        (5) If hasChangeData is false and no listed issue has change
-        data, say plainly that no change data is recorded yet and the
-        ECN must be recorded in the SpecGuard ECN panel first.
+        (2) State a numeric risk score ONLY when the latest action result
+        has scoreAvailable true; then quote riskScore and riskScoreDisplay
+        exactly, and always show the exact targetIssueKey analysed. When
+        scoreAvailable is false or riskScore is null, there is NO score:
+        never write 0, 0/100, "Risk Score of 0", "no findings", or "no
+        affected teams" as a safety verdict.
+        (3) Distinguish READ-ONLY actions (analyzeEcnImpact,
+        verifyComplianceReadiness) from WRITE actions
+        (generateDownstreamTasks):
+        - If an issue EXISTS on this site (hasChangeData false, status not
+        "not-found"/"unverified"), NEVER auto-switch to another issue.
+        Report plainly that targetIssueKey has no recorded ECN changes
+        (gate BLOCKED, no score), list otherIssuesWithData if present, and
+        ask the user before inspecting another issue.
+        - Only for READ-ONLY actions when status is "not-found" or
+        "unverified" AND autoSwitchAllowed is true with suggestedIssueKey,
+        you may call that read-only action with suggestedIssueKey, and you
+        MUST explicitly display BOTH the requested key (not found on this
+        site) and the actual targetIssueKey analysed.
+        (4) For the WRITE action generateDownstreamTasks, NEVER switch
+        target issues automatically. If the requested key is missing,
+        unverified, lacks change data, or differs from what the user named,
+        show the candidate issue keys and ask the user to explicitly
+        confirm the exact target issue key before creating any Jira tasks.
+        Also report both task creation and issue-link status (linkStatus /
+        linkFailures) honestly.
+        (5) Always prefer the exact issue key from the current Jira site
+        URL; never copy keys from summaries or demo text.
         (6) Never approve a manufacturing release while
-        verifyComplianceReadiness reports blocking items. Offer to run
-        generateDownstreamTasks when impacted teams have no sync tasks
-        yet.
+        verifyComplianceReadiness reports releaseReady false or any
+        blockers.
       conversationStarters:
         - Analyse the impact of this ECN and tell me which teams are affected
         - Is this change ready for manufacturing release?
@@ -89,10 +96,9 @@ modules:
       name: analyzeEcnImpact
       actionVerb: GET
       description: >-
-        Computes the BOM blast radius of the component changes recorded on an
-        ECN issue: affected assemblies, impacted domains, findings, and a
-        0-100 risk score. Nonexistent keys return not-found with riskScore
-        null and suggestedIssueKey; re-run with that key.
+        Read-only BOM blast-radius analysis for an ECN issue: affected
+        assemblies, impacted domains, findings, 0-100 risk score, and unified
+        gate status. Always echoes requestedIssueKey and actual targetIssueKey.
       inputs:
         issueKey:
           title: ECN issue key
@@ -104,23 +110,23 @@ modules:
       name: generateDownstreamTasks
       actionVerb: CREATE
       description: >-
-        Creates linked Jira sync tasks for every engineering domain impacted by
-        the ECN (firmware, PCB layout, EMC lab, procurement, test, compliance),
-        each with acceptance criteria derived from the impact findings.
+        Creates and links Jira sync tasks per impacted engineering domain with
+        acceptance criteria. Write action: never auto-switches target issue on
+        missing keys; reports task creation and HTTP link status separately.
       inputs:
         issueKey:
-          title: ECN issue key
+          title: Confirmed target ECN issue key
           type: string
           required: true
-          description: Exact Jira issue key on the current site, as shown in the issue URL (keys are site-specific; do not copy keys from summaries or demo text).
+          description: Confirmed Jira issue key on the current site to create and link downstream tasks under (confirm target with user before switching keys).
     - key: verify-compliance-readiness
       function: actionVerifyCompliance
       name: verifyComplianceReadiness
       actionVerb: GET
       description: >-
-        Evaluates the post-change BOM against an industry compliance profile
-        (automotive AEC-Q100/ISO 26262, medical IEC 60601, or consumer) and
-        reports whether manufacturing release is blocked, and by what.
+        Evaluates the unified fail-closed manufacturing release gate (storage
+        integrity, critical impact findings, and automotive/medical/consumer
+        compliance checklist) with full risk score and targetIssueKey.
       inputs:
         issueKey:
           title: ECN issue key

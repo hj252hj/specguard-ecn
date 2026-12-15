@@ -65,7 +65,7 @@ export function generateDownstreamTasks(
         findings.map((f) => `- [${f.level.toUpperCase()}] ${f.title}: ${f.detail}`).join('\n'),
       acceptanceCriteria: findings.map((f) => `Resolve: ${f.title}`),
       priority: priorityFor(findings),
-      labels: ['specguard-ecn', `domain-${domain}`],
+      labels: ['specguard-sync-task', `domain-${domain}`],
     });
   }
 
@@ -80,7 +80,7 @@ export function generateDownstreamTasks(
           blockers.map((i) => `- [${i.level.toUpperCase()}] ${i.label}: ${i.detail}`).join('\n'),
         acceptanceCriteria: blockers.map((i) => `Close: ${i.label}`),
         priority: blockers.some((i) => i.level === 'critical') ? 'Highest' : 'High',
-        labels: ['specguard-ecn', 'domain-compliance', `profile-${compliance.profile}`],
+        labels: ['specguard-sync-task', 'domain-compliance', `profile-${compliance.profile}`],
       });
     }
   }

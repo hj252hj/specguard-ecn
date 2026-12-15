@@ -112,6 +112,10 @@ test('downstream tasks: one per affected domain with acceptance criteria', () =>
   assert.equal(fw.priority, 'Highest');
   assert.ok(fw.acceptanceCriteria.length >= 1);
   assert.ok(fw.description.includes('Logic voltage domain changed'));
+  for (const t of tasks) {
+    assert.ok(t.labels.includes('specguard-sync-task'));
+    assert.equal(t.labels.includes('specguard-ecn'), false);
+  }
 });
 
 test('risk score is capped at 100', () => {
@@ -168,4 +172,50 @@ test('sanitizeChanges tolerates non-array storage values', () => {
     assert.deepEqual(changes, []);
     assert.deepEqual(droppedIds, []);
   }
+});
+
+test('sanitizeChanges drops array newAttrs and malformed inner attribute types or enums', () => {
+  const raw = [
+    { componentId: 'u2-can', newAttrs: [], reason: 'array is not attrs object' },
+    { componentId: 'u2-can', newAttrs: { rohs: 'false' }, reason: 'string boolean bypass' },
+    { componentId: 'u2-can', newAttrs: { tempGrade: 'COMMERCIAL' }, reason: 'invalid enum case' },
+    { componentId: 'u2-can', newAttrs: { lifecycle: 'EOL' }, reason: 'invalid lifecycle enum' },
+    { componentId: 'u4-temp-sensor', newAttrs: { busAddresses: '0x49' }, reason: 'non-array addresses' },
+    { componentId: 'u2-can', newAttrs: { supplyRange: [5.5, 3.0] }, reason: 'inverted range' },
+    { componentId: 'u3-ldo', newAttrs: { packageCode: 'SOT-23-5' }, reason: 'valid entry' },
+  ];
+  const { changes, droppedIds } = sanitizeChanges(DEMO_BOM, raw);
+  assert.equal(changes.length, 1);
+  assert.equal(changes[0].componentId, 'u3-ldo');
+  assert.deepEqual(droppedIds, ['u2-can', 'u2-can', 'u2-can', 'u2-can', 'u4-temp-sensor', 'u2-can']);
+});
+
+test('LDO second-source profile matrix: Automotive stays blocked by baseline EEPROM, Consumer/Medical clear on sign-off', () => {
+  const impact = analyzeImpact(DEMO_BOM, DEMO_CHANGE_LDO_SECOND_SOURCE);
+  assert.equal(impact.riskScore, 30);
+  assert.deepEqual(
+    impact.findings.map((f) => f.id).sort(),
+    ['emc-retest:u3-ldo', 'package:u3-ldo'],
+  );
+
+  const autoSigned = evaluateCompliance(DEMO_BOM, DEMO_CHANGE_LDO_SECOND_SOURCE, 'automotive', [
+    'iso26262-asil',
+    'ppap',
+    'emc-cispr25',
+  ]);
+  assert.equal(autoSigned.releaseReady, false);
+  assert.ok(autoSigned.blockingItemIds.includes('automotive:aec-q100'));
+  assert.ok(autoSigned.blockingItemIds.includes('automotive:temp-automotive'));
+
+  const consumerOpen = evaluateCompliance(DEMO_BOM, DEMO_CHANGE_LDO_SECOND_SOURCE, 'consumer');
+  assert.equal(consumerOpen.releaseReady, false);
+  const consumerSigned = evaluateCompliance(DEMO_BOM, DEMO_CHANGE_LDO_SECOND_SOURCE, 'consumer', ['fcc-ce']);
+  assert.equal(consumerSigned.releaseReady, true);
+
+  const medicalSigned = evaluateCompliance(DEMO_BOM, DEMO_CHANGE_LDO_SECOND_SOURCE, 'medical', [
+    'iec60601-safety',
+    'iso14971-risk',
+    'dhf-traceability',
+  ]);
+  assert.equal(medicalSigned.releaseReady, true);
 });
