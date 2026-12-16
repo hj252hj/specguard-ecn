@@ -225,14 +225,25 @@ test('resolveActionIssue explains the empty-site case', async () => {
 
 const seedData = await import('../dist/engine/seed-data.js');
 
-function memoryStorage() {
+function memoryStorage(ttlLagMs = 0) {
   const properties = new Map();
   const kv = new Map();
   const createdAt = new Map();
+  const expiresAt = new Map();
+  function remove(key) {
+    createdAt.delete(key);
+    expiresAt.delete(key);
+    return kv.delete(key);
+  }
+  // Forge may still return expired values until asynchronous physical deletion.
+  function purgeExpired(key) {
+    if (expiresAt.has(key) && Date.now() >= expiresAt.get(key) + ttlLagMs) remove(key);
+  }
   return {
     properties,
     kv,
     createdAt,
+    expiresAt,
     propertyGet: async (issueKey, propertyKey) => {
       const id = `${issueKey}:${propertyKey}`;
       return properties.has(id)
@@ -243,17 +254,24 @@ function memoryStorage() {
       properties.set(`${issueKey}:${propertyKey}`, value);
       return { status: 'ok' };
     },
-    kvsGet: async (key) =>
-      kv.has(key) ? { status: 'found', value: kv.get(key), createdAt: createdAt.get(key) } : { status: 'missing' },
+    kvsGet: async (key) => {
+      purgeExpired(key);
+      return kv.has(key) ? { status: 'found', value: kv.get(key), createdAt: createdAt.get(key) } : { status: 'missing' };
+    },
     kvsSet: async (key, value, options) => {
+      purgeExpired(key);
       if (options?.keyPolicy === 'FAIL_IF_EXISTS' && kv.has(key)) {
         return { status: 'unavailable', error: 'already exists' };
       }
       if (!kv.has(key)) createdAt.set(key, Date.now());
+      if (options?.ttl) {
+        const ms = { SECONDS: 1000, MINUTES: 60_000, HOURS: 3_600_000, DAYS: 86_400_000 };
+        expiresAt.set(key, Date.now() + options.ttl.value * ms[options.ttl.unit]);
+      } else expiresAt.delete(key);
       kv.set(key, value);
       return { status: 'ok' };
     },
-    kvsDelete: async (key) => kv.delete(key),
+    kvsDelete: async (key) => remove(key),
   };
 }
 
@@ -1702,8 +1720,8 @@ const signFcc = (deps, revoke = false) => backend.handleConfirmManualItem({
 const canRelease = async (deps) =>
   (await backend.releaseGateValidator({ issue: reviewContext.extension.issue }, deps)).result;
 
-async function consumerLdo() {
-  const deps = authorizedDeps(memoryStorage());
+async function consumerLdo(store = memoryStorage()) {
+  const deps = authorizedDeps(store);
   await applyPreset(deps, 'ldo');
   const profile = await backend.handleSetProfile({ context: reviewContext, payload: { profile: 'consumer' } }, deps);
   assert.equal(profile.ecn.profile, 'consumer');
@@ -4122,7 +4140,7 @@ test('[Round L] delayed release cannot retire an active successor after either l
       ...d,
       kvsSet: async (k, v, o) => {
         if (!k.startsWith('released:' + base + ':')) return d.kvsSet(k, v, o);
-        assert.deepEqual(o, { keyPolicy: 'FAIL_IF_EXISTS' });
+        assert.deepEqual(o, { keyPolicy: 'FAIL_IF_EXISTS', ttl: { value: 10, unit: 'MINUTES' } });
         deliver = () => d.kvsSet(k, v, o);
         return offline;
       },
@@ -4150,6 +4168,7 @@ test('[Round L] delayed release cannot retire an active successor after either l
           assert.notEqual(k, prior);
           assert.equal(d.kv.get(prior), old);
           assert.equal((await deliver()).status, 'ok');
+          assert.equal(d.expiresAt.get('released:' + base + ':' + old.owner), clock + 600_000);
           assert.equal((await deliver()).status, 'unavailable');
           assert.equal(d.kv.get(k), v);
           assert.equal(d.kv.has('released:' + base + ':' + v.owner), false);
@@ -4319,4 +4338,368 @@ test('[Round L] original reordered attributes migrate only for verified preset c
     assert.equal(upgraded.ecn.manualSignoffs.length, mode === 'sign' ? 1 : 0);
     assert.equal(await canRelease(d), mode === 'sign');
   }
+});
+
+function reorderedEmptyOriginal() {
+  const bom = structuredClone(seedData.DEMO_BOM);
+  const changeFingerprint = backend.computeLegacyChangeFingerprint(bom, []);
+  for (const c of bom.components) c.attrs = Object.fromEntries(Object.entries(c.attrs).reverse());
+  assert.notEqual(backend.computeLegacyChangeFingerprint(bom, []), changeFingerprint);
+  return {
+    bom, changes: [], profile: 'consumer', changeRevision: 0, changeFingerprint,
+    manualSignoffs: [], confirmedManualIds: [],
+  };
+}
+
+test('[Round M P2-1] an authorized preset upgrades a reordered profile-only original without trusting reads', async () => {
+  const d = authorizedDeps(memoryStorage());
+  const original = reorderedEmptyOriginal();
+  d.properties.set('ECU-3:specguard-ecn', structuredClone(original));
+  const loaded = await backend.loadEcn('ECU-3', d);
+  assert.deepEqual(loaded.integrityErrors, []);
+  assert.equal(loaded.needsUpgrade, true);
+  assert.equal(loaded.legacyFingerprint, true);
+  await blockedReviewIssue(d);
+  await assertNoPendingDispatch(d);
+  const denied = await applyPreset({ ...d, verifyPermissions: async () => ({ ok: false }) }, 'ldo');
+  assert.match(denied.error, /EDIT_ISSUES/);
+  assert.deepEqual(d.properties.get('ECU-3:specguard-ecn'), original);
+  assert.equal(d.kv.size, 0);
+  const upgraded = await applyPreset(d, 'ldo', {
+    expectedChangeRevision: 0, expectedStateVersion: 0, expectedChangeFingerprint: original.changeFingerprint,
+  });
+  assert.equal(upgraded.error, undefined);
+  assert.equal(upgraded.ecn.profile, 'consumer');
+  assert.equal(upgraded.ecn.changeRevision, 1);
+  assert.equal(upgraded.ecn.stateVersion, 1);
+  assert.equal(upgraded.ecn.changeFingerprint,
+    backend.computeChangeFingerprint(seedData.DEMO_BOM, seedData.DEMO_CHANGE_LDO_SECOND_SOURCE));
+  assert.equal(upgraded.gate.scoreTrusted, true);
+  assert.equal(upgraded.gate.releaseReady, false);
+  assert.equal((await signFcc(d)).gate.releaseReady, true);
+});
+
+test('[Round M P2-1] a changed BOM, wrong fingerprint or nonzero revision cannot use the empty preset', async () => {
+  for (const mode of ['bom', 'name', 'fingerprint', 'revision']) {
+    const d = authorizedDeps(memoryStorage());
+    const original = reorderedEmptyOriginal();
+    if (mode === 'bom') original.bom.components[0].mpn += '-modified';
+    // The engineering fingerprint omits names. The full preset comparison must cover them.
+    if (mode === 'name') original.bom.components[0].name += '-modified';
+    if (mode === 'fingerprint') original.changeFingerprint = 'sha256:0000000000000000';
+    if (mode === 'revision') original.changeRevision = 1;
+    d.properties.set('ECU-3:specguard-ecn', structuredClone(original));
+    const loaded = await backend.loadEcn('ECU-3', d);
+    assert.equal(loaded.legacyFingerprint, false, mode);
+    assert.match(loaded.integrityErrors.join(' '), /changeFingerprint/, mode);
+    assert.ok((await applyPreset(d, 'ldo')).error, mode);
+    await blockedReviewIssue(d);
+    assert.deepEqual(d.properties.get('ECU-3:specguard-ecn'), original);
+    assert.equal(d.kv.size, 0);
+  }
+});
+
+test('[Round M P2-2] immediate or lagged release-marker expiry never retires a live edit or dispatch', async (t) => {
+  let clock = Date.now();
+  t.mock.method(Date, 'now', () => clock);
+  for (const lag of [0, 48 * 3_600_000]) {
+    for (const dispatch of [false, true]) {
+      const d = await consumerLdo(memoryStorage(lag));
+      let seq = 0;
+      d.createIssue = async () => ({ key: 'ECU-' + ++seq });
+      d.linkIssues = async () => ({ linked: true });
+      const generate = (deps) => backend.actionGenerateTasks({ issueKey: 'ECU-3' }, deps);
+      assert.equal((await signFcc(d)).gate.releaseReady, true);
+      if (dispatch) assert.ok((await generate(d)).created.length);
+      const base = dispatch ? 'dispatch:ECU-3' : 'ecn-lock:ECU-3';
+      const slot = base + (dispatch ? ':s1' : ':s3');
+      const old = d.kv.get(slot);
+      const marker = 'released:' + base + ':' + old.owner;
+      const expiry = d.expiresAt.get(marker);
+      assert.equal(expiry, clock + 600_000);
+      assert.ok(expiry > old.expiresAt + 10_000);
+      assert.ok([...d.expiresAt.keys()].every((k) => k.startsWith('released:')));
+
+      clock = expiry + lag - 1;
+      assert.equal((await d.kvsGet(marker)).status, 'found');
+      assert.equal(await canRelease(d), true);
+      // Leave a successor active across physical removal of the old marker.
+      const held = {
+        ...d, kvsSet: async (k, v, o) => k.startsWith('released:' + base + ':') ? offline : d.kvsSet(k, v, o),
+      };
+      if (dispatch) assert.ok((await generate(held)).existing.length);
+      else assert.equal((await signFcc(held, true)).gate.scoreTrusted, false);
+      const next = d.kv.get(heldSlot(d, base));
+      assert.notEqual(next.owner, old.owner);
+      clock++;
+      assert.equal((await d.kvsGet(marker)).status, 'missing');
+      assert.equal((await d.kvsGet(slot)).value, old);
+      assert.ok(next.expiresAt > clock);
+      const assertActive = async () => {
+        if (!dispatch) await blockedReviewIssue(d);
+        assert.equal((await applyPreset(d, 'can')).conflict, true);
+        const competing = await generate(d);
+        assert.deepEqual(competing.created, []);
+        if (dispatch) assert.match(competing.error, /reserve task creation/i);
+      };
+      await assertActive();
+      // A duplicate of the original release can now land again, but only for the old UUID.
+      const replay = await d.kvsSet(marker, true, { keyPolicy: 'FAIL_IF_EXISTS', ttl: { value: 10, unit: 'MINUTES' } });
+      assert.equal(replay.status, 'ok');
+      assert.equal(d.kv.has('released:' + base + ':' + next.owner), false);
+      await assertActive();
+      clock = next.expiresAt;
+      assert.equal((await applyPreset(d, 'can')).error, undefined);
+    }
+  }
+});
+
+function proofKeys(token) {
+  return ['', 'seal:', 'publication:', 'confirmation:'].map((part) => 'ecn-commit:' + part + 'ECU-3:' + token);
+}
+
+test('[Round M P2-2] a reader spanning revocation fails closed while fresh readers use only the new proofs', async () => {
+  const d = await consumerLdo();
+  const signed = await signFcc(d);
+  const old = proofKeys(signed.ecn.writeToken);
+  assert.ok(old.every((k) => d.kv.has(k)));
+  // The reader has the old primary, fence and head. Finish a revoke before its proof GETs.
+  let revoke;
+  const stale = await backend.handleGetAssessment({ context: reviewContext }, {
+    ...d,
+    kvsGet: async (k) => {
+      if (old.includes(k)) {
+        revoke ??= signFcc(d, true);
+        await revoke;
+      }
+      return d.kvsGet(k);
+    },
+  });
+  const current = await revoke;
+  assert.equal(current.error, undefined);
+  assert.ok(old.every((k) => !d.kv.has(k)));
+  assert.ok(proofKeys(current.ecn.writeToken).every((k) => d.kv.has(k)));
+  assert.equal(stale.gate.scoreTrusted, false);
+  assert.equal(stale.gate.releaseReady, false);
+  assert.deepEqual(stale.ecn.confirmedManualIds, []);
+  const reads = [];
+  const fresh = await backend.handleGetAssessment({ context: reviewContext }, {
+    ...d, kvsGet: async (k) => { reads.push(k); return d.kvsGet(k); },
+  });
+  assert.equal(reads.some((k) => old.includes(k)), false);
+  assert.equal(fresh.gate.scoreTrusted, true);
+  assert.equal(fresh.gate.releaseReady, false);
+  assert.equal((await signFcc(d)).gate.releaseReady, true);
+});
+
+test('[Round M P2-2] failed or delayed cleanup cannot change a save or delete successor proofs', async () => {
+  const d = await consumerLdo();
+  const old = proofKeys(d.properties.get('ECU-3:specguard-ecn').writeToken);
+  const attempts = [];
+  const signed = await signFcc({
+    ...d,
+    kvsDelete: (k) => {
+      if (k.startsWith('ecn-commit:intent:')) return d.kvsDelete(k);
+      attempts.push(k);
+      if (k === old[0]) throw Error('failed before sending');
+      if (k === old[1]) return Promise.reject(Error('lost response'));
+      return Promise.resolve(offline);
+    },
+  });
+  assert.deepEqual(attempts.sort(), old.sort());
+  assert.equal(signed.error, undefined);
+  assert.equal(signed.storageWarning, null);
+  assert.equal(signed.gate.releaseReady, true);
+  assert.equal(await canRelease(d), true);
+  const revoked = await signFcc(d, true);
+  assert.equal(revoked.error, undefined);
+  for (const k of attempts) await d.kvsDelete(k);
+  assert.ok(proofKeys(revoked.ecn.writeToken).every((k) => d.kv.has(k)));
+  assert.equal(await canRelease(d), false);
+  assert.equal((await backend.handleGetAssessment({ context: reviewContext }, d)).gate.scoreTrusted, true);
+});
+
+test('[Round M P2-2] pending writes and recovery never prune the last good proofs or unresolved intent', async (t) => {
+  let clock = Date.now();
+  t.mock.method(Date, 'now', () => clock);
+  const d = await consumerLdo();
+  const old = proofKeys(d.properties.get('ECU-3:specguard-ecn').writeToken);
+  const pending = await signFcc({ ...d, kvsDelete: async () => false });
+  assertPending(pending);
+  const token = d.properties.get('ECU-3:specguard-ecn').writeToken;
+  const keep = [...old, 'ecn-commit:intent:ECU-3:' + token, ...proofKeys(token).slice(0, 2)];
+  assert.ok(keep.every((k) => d.kv.has(k)));
+  clock += 61_000;
+  await blockedReviewIssue(d);
+  const recovered = await applyPreset(d, 'ldo');
+  assert.equal(recovered.error, undefined);
+  assert.equal(recovered.gate.releaseReady, false);
+  assert.ok(keep.every((k) => d.kv.has(k)));
+});
+
+test('[Round M P2-2] a crash during cleanup leaves the revoke intact and a partial old proof cannot replay', async (t) => {
+  let clock = Date.now();
+  t.mock.method(Date, 'now', () => clock);
+  const d = await consumerLdo();
+  const signed = await signFcc(d);
+  const old = proofKeys(signed.ecn.writeToken);
+  assert.equal(await canRelease(d), true);
+  const ready = structuredClone(d.properties);
+  const head = 'ecn-commit:head:ECU-3';
+  const oldHead = d.kv.get(head);
+  const crash = authorizedDeps(memoryStorage());
+  await signFcc({
+    ...d,
+    kvsDelete: async (k) => {
+      if (old.includes(k) && !crash.kv.size) {
+        // Fork persistent storage at the first cleanup request, before lock release.
+        for (const name of ['kv', 'properties', 'createdAt', 'expiresAt']) {
+          for (const [key, value] of structuredClone(d[name])) crash[name].set(key, value);
+        }
+      }
+      return d.kvsDelete(k);
+    },
+  }, true);
+  assert.ok(old.every((k) => crash.kv.has(k)));
+  const interrupted = (missing) => ({
+    ...crash, kvsGet: async (k) => missing.includes(k) ? { status: 'missing' } : crash.kvsGet(k),
+  });
+  const oneDeleted = interrupted([old[0]]);
+  await blockedReviewIssue(oneDeleted);
+  clock += 61_000;
+  const after = await backend.handleGetAssessment({ context: reviewContext }, oneDeleted);
+  assert.equal(after.gate.scoreTrusted, true);
+  assert.equal(after.gate.releaseReady, false);
+  assert.deepEqual(after.ecn.confirmedManualIds, []);
+  // Even replaying both Jira records and the old head needs every positive proof.
+  for (const p of ['ECU-3:specguard-ecn', 'ECU-3:specguard-fence']) crash.properties.set(p, ready.get(p));
+  crash.kv.set(head, oldHead);
+  for (let mask = 1; mask < 2 ** old.length; mask++) {
+    const partial = interrupted(old.filter((_, i) => mask & (1 << i)));
+    await blockedReviewIssue(partial);
+    await assertNoPendingDispatch(partial);
+  }
+});
+
+test('[Round M P2-2] lost ownership or incomplete final readback skips cleanup without authorizing a write', async () => {
+  for (const fault of ['successor', 'primary', 'confirmation', 'read-error']) {
+    const d = await consumerLdo();
+    const old = proofKeys(d.properties.get('ECU-3:specguard-ecn').writeToken);
+    let failRead = false;
+    const signed = await signFcc({
+      ...d,
+      kvsSet: async (k, v, o) => {
+        if (k === 'audit:ECU-3') {
+          const current = d.properties.get('ECU-3:specguard-ecn');
+          if (fault === 'successor') d.kv.set('ecn-lock:ECU-3:s4', { owner: 'next', expiresAt: Date.now() + 60_000 });
+          if (fault === 'primary') d.properties.set('ECU-3:specguard-ecn', { ...current, profile: 'medical' });
+          if (fault === 'confirmation') d.kv.delete('ecn-commit:confirmation:ECU-3:' + current.writeToken);
+          if (fault === 'read-error') failRead = true;
+        }
+        return d.kvsSet(k, v, o);
+      },
+      propertyGet: async (k, p) => {
+        if (failRead && p === 'specguard-ecn') {
+          failRead = false;
+          throw Error('cleanup read unavailable');
+        }
+        return d.propertyGet(k, p);
+      },
+    });
+    assert.equal(signed.error, undefined, fault);
+    assert.ok(old.every((k) => d.kv.has(k)), fault);
+    if (fault === 'read-error') assert.equal(signed.gate.releaseReady, true);
+    else await blockedReviewIssue(d);
+  }
+});
+
+test('[Round M P2-2] stalled cleanup reads and deletes cannot hold the edit lease until expiry', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  for (const stall of ['read', 'delete']) {
+    const d = await consumerLdo();
+    const old = proofKeys(d.properties.get('ECU-3:specguard-ecn').writeToken);
+    const started = Promise.withResolvers();
+    const resume = Promise.withResolvers();
+    let audited = false;
+    const save = signFcc({
+      ...d,
+      kvsSet: async (k, v, o) => {
+        if (k === 'audit:ECU-3') audited = true;
+        return d.kvsSet(k, v, o);
+      },
+      propertyGet: async (k, p) => {
+        if (audited && stall === 'read' && p === 'specguard-ecn') {
+          audited = false;
+          started.resolve();
+          await resume.promise;
+        }
+        return d.propertyGet(k, p);
+      },
+      kvsDelete: async (k) => {
+        if (stall === 'delete' && old.includes(k)) {
+          started.resolve();
+          await resume.promise;
+        }
+        return d.kvsDelete(k);
+      },
+    });
+    await started.promise;
+    await blockedReviewIssue(d);
+    t.mock.timers.tick(1000);
+    assert.equal((await save).gate.releaseReady, true);
+    assert.equal((await signFcc(d, true)).gate.releaseReady, false);
+    resume.resolve();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.ok(old.every((k) => d.kv.has(k) === (stall === 'read')));
+    assert.equal(await canRelease(d), false);
+  }
+});
+
+test('[Round M P2-2] a verified replacement preserves abort exclusions and pre-confirmation evidence', async () => {
+  const d = await consumerLdo();
+  const failed = await signFcc({
+    ...d,
+    kvsSet: async (k, v, o) => k.startsWith('ecn-commit:seal:') && v.status === 'committed'
+      ? offline : d.kvsSet(k, v, o),
+  });
+  assert.ok(failed.error);
+  const token = d.kv.get('ecn-commit:head:ECU-3').writeToken;
+  const keep = [...proofKeys(token).slice(0, 2), 'ecn-abort:ECU-3:' + token, 'ecn-commit:intent:ECU-3:' + token];
+  assert.equal(d.kv.get(keep[1]).status, 'aborted');
+  assert.equal((await applyPreset(d, 'ldo')).error, undefined);
+  assert.ok(keep.every((k) => d.kv.has(k)));
+
+  const legacy = authorizedDeps(memoryStorage());
+  const prior = seedCommittedProperty(legacy, 'ECU-3', {
+    bom: seedData.DEMO_BOM, changes: seedData.DEMO_CHANGE_LDO_SECOND_SOURCE, profile: 'consumer',
+  });
+  assert.equal((await signFcc(legacy)).gate.releaseReady, true);
+  assert.ok(proofKeys(prior.writeToken).slice(0, 3).every((k) => legacy.kv.has(k)));
+});
+
+test('[Round M P2-2] clean writes keep contiguous slots and only the current proof set after TTL removal', async (t) => {
+  let clock = Date.now();
+  t.mock.method(Date, 'now', () => clock);
+  let seq = 0;
+  const d = authorizedDeps(memoryStorage(), {
+    createIssue: async () => ({ key: 'ECU-' + ++seq }),
+    linkIssues: async () => ({ linked: true }),
+  });
+  const writes = 17;
+  for (let i = 0; i < writes; i++) assert.equal((await applyPreset(d, 'ldo')).error, undefined);
+  const generate = () => backend.actionGenerateTasks({ issueKey: 'ECU-3' }, d);
+  assert.ok((await generate()).created.length);
+  assert.ok((await generate()).existing.length);
+  assert.equal(d.expiresAt.size, writes + 2);
+  clock += 600_000;
+  for (const k of d.kv.keys()) await d.kvsGet(k);
+  const current = d.properties.get('ECU-3:specguard-ecn');
+  assert.deepEqual(new Set(d.kv.keys()), new Set([
+    ...Array.from({ length: writes }, (_, i) => 'ecn-lock:ECU-3:s' + (i + 1)),
+    'dispatch:ECU-3:s1', 'dispatch:ECU-3:s2', 'ecn-commit:head:ECU-3', 'ecn:ECU-3', 'audit:ECU-3',
+    ...proofKeys(current.writeToken),
+  ]));
+  assert.equal((await backend.handleGetAssessment({ context: reviewContext }, d)).gate.scoreTrusted, true);
+  assert.equal((await applyPreset(d, 'can')).error, undefined);
+  assert.ok(d.kv.has('ecn-lock:ECU-3:s' + (writes + 1)));
 });

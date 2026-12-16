@@ -238,11 +238,21 @@ function App() {
       <Heading size="medium">Data handling, storage consistency &amp; zero egress</Heading>
       <Box padding="space.100">
         <Text>
-          Authoritative ECN state lives in Jira issue properties (specguard-ecn, 32 KB limit) with
-          Forge KVS as a best-effort secondary cache; primary storage or record-integrity errors
-          fail closed across all surfaces. The panel&apos;s audit trail (specguard-audit) is a
-          best-effort rolling operational log retaining the latest 50 events per issue. Zero
-          external APIs or Forge LLM calls are made — no BOM or issue data leaves Atlassian Cloud.
+          Jira issue properties hold the ECN (specguard-ecn, 32 KB limit) and a best-effort audit
+          log (specguard-audit) capped at 50 events per issue. Forge KVS holds locks, commit proofs
+          and best-effort copies. Primary storage and integrity errors block release.
+          SpecGuard makes no external API or Forge LLM calls. No BOM or issue data leaves Atlassian Cloud.
+        </Text>
+        <Text>
+          Each edit or dispatch that acquires a lock adds one permanent slot, even on failure.
+          A gap could hide a live lock. New release markers expire after 10 minutes. Forge may
+          take another 48 hours to remove them. Older markers without a TTL remain.
+        </Text>
+        <Text>
+          A verified save keeps four current proofs and tries to remove the previous verified
+          marker, seal, receipt and confirmation. Cleanup requires both saves to use numbered
+          locks. Older or incomplete proofs, unresolved intents, abort records and up to four
+          proofs per missed cleanup can remain indefinitely.
         </Text>
       </Box>
     </Stack>

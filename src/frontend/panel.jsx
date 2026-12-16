@@ -458,7 +458,8 @@ function App() {
 
       <Heading size="small">Audit trail</Heading>
       <Text>
-        {`Best-effort rolling operational log (retains latest ${data.auditCap ?? 50} events on this issue property).`}
+        {`This best-effort audit log retains the latest ${data.auditCap ?? 50} events on this issue. `}
+        See the SpecGuard ECN Console for separate lock and commit proof retention.
       </Text>
       {(data.audit ?? []).length === 0 && <Text>No audit entries yet.</Text>}
       {(data.audit ?? []).map((entry, i) => (

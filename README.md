@@ -112,11 +112,33 @@ about it until boards fail in manufacturing.
    honor the same logical expiry (60 seconds for edits, 120 for dispatch).
    Old fixed keys are respected until their server `EXPIRE_TIME`.
 
-   **Platform limits.** Slots and release markers have no TTL. Storage grows
-   with attempts. Readers locate the last contiguous slot with logarithmic
-   point reads and check for a successor after observing release or expiry.
-   They assume this history remains intact. The issue lock covers the audit
-   append. The panel retains the latest 50 events and displays save warnings
+   **KVS retention per issue.** Each edit or dispatch attempt that claims a
+   slot adds **one permanent key with no TTL**, even if the operation fails or reuses
+   existing tasks. Contenders that never claim a slot add none. Readers use
+   logarithmic point reads to find the first gap and recheck for a successor
+   after release or expiry. Removing a slot could hide a live successor.
+   The current seal also needs its slot as ownership evidence.
+
+   Each new release marker has a **10-minute TTL** from insertion. This exceeds
+   both leases and the clock margin. Release takes effect immediately, and the
+   owner UUID is never reused. [Forge can still return expired keys for up to
+   48 hours](https://developer.atlassian.com/platform/forge/storage-reference/kvs-api/#time-to-live-ttl).
+   Markers written without a TTL by older builds remain indefinitely.
+
+   A clean sequence of ECN saves keeps **four current proof keys** per issue
+   (marker, seal, receipt and confirmation) plus one head and up to two mirrors.
+   After verifying both the previous and replacement commits under the edit
+   lock, the writer tries to delete only the previous token's four proofs.
+   Both commits must use slot-bound confirmation. The writer waits up to one
+   second for cleanup, including a final readback. Deletes already sent can
+   finish later. A missed or partial cleanup can leave
+   up to four extra keys per superseded commit indefinitely. There is no
+   historical sweep. Earlier formats and interrupted attempts can also leave
+   proof keys, up to one unresolved intent and one abort entry per token. These
+   records have no TTL. Cleanup never deletes intents or abort exclusions.
+
+   **Platform limits.** The issue lock covers the audit append.
+   The panel retains the latest 50 events and displays save warnings
    alongside the refreshed assessment. Jira and KVS have no common atomic
    commit. The protocol assumes clocks within the five-second margin,
    [strict KVS point reads](https://developer.atlassian.com/platform/forge/storage-reference/kvs/#data-consistency)
@@ -138,9 +160,10 @@ about it until boards fail in manufacturing.
    and original fingerprint. For original records without a digest, reordered
    attributes can migrate if the complete BOM and change list match a built-in
    preset under canonical JSON and the stored fingerprint matches that preset's
-   original serialization. Applying a clean preset to recover an eligible
-   unverified snapshot restores the reference BOM and automotive profile and
-   clears active sign-offs.
+   original serialization. This includes the empty change list only at
+   revision zero, for issues that saved just a profile. Applying a clean
+   preset to recover an eligible unverified snapshot restores the reference
+   BOM and automotive profile and clears active sign-offs.
 
 All deterministic analysis runs on Atlassian (`Runs on Atlassian`, zero
 external data egress, zero Forge LLM calls). See [PRIVACY.md](./PRIVACY.md)

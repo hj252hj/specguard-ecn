@@ -53,6 +53,7 @@ const TASKS_PROPERTY_KEY = 'specguard-downstream';
 const ECN_LEASE_MS = 60_000;
 const ECN_LOCK_SAFETY_MARGIN_MS = 5000;
 const PUBLICATION_WINDOW_MS = 3000;
+const PROOF_CLEANUP_BUDGET_MS = 1000;
 const ABORT_TOKEN_CAP = 200;
 export const AUDIT_CAP = 50;
 // Jira issue-property values are capped at 32KB; stay safely under it in UTF-8 bytes.
@@ -261,8 +262,10 @@ async function verifyLease(d, base, { slot, owner, expiresAt, leaseDeadline }) {
 
 async function releaseLockSafely(d, base, owner) {
   // A delayed insert can only retire this UUID, never a successor's slot.
-  return d.kvsSet(releaseKey(base, owner), true, { keyPolicy: 'FAIL_IF_EXISTS' })
-    .catch((err) => ({ status: 'unavailable', error: errText(err) }));
+  // Only live leases consult this flag. Ten minutes exceeds both leases plus clock skew.
+  return d.kvsSet(releaseKey(base, owner), true, {
+    keyPolicy: 'FAIL_IF_EXISTS', ttl: { value: 10, unit: 'MINUTES' },
+  }).catch((err) => ({ status: 'unavailable', error: errText(err) }));
 }
 
 async function kvsSetSafe(key, value, options) {
@@ -507,7 +510,8 @@ export function normalizeEcn(stored, options = {}) {
       changeFingerprint = computedFingerprint;
     } else if (stored.changeFingerprint === legacyComputedFingerprint ||
         (options.original && canonicalJson(stored.bom) === canonicalJson(DEMO_BOM) &&
-          [DEMO_CHANGE_CAN_SWAP, DEMO_CHANGE_LDO_SECOND_SOURCE].some((preset) =>
+          [[], DEMO_CHANGE_CAN_SWAP, DEMO_CHANGE_LDO_SECOND_SOURCE].some((preset) =>
+            (preset.length > 0 || stored.changeRevision === 0) &&
             canonicalJson(stored.changes) === canonicalJson(preset) &&
             stored.changeFingerprint === computeLegacyChangeFingerprint(DEMO_BOM, preset))) ||
         (options.verifiedLegacyDigest && /^sha256:[a-f0-9]{16}$/.test(stored.changeFingerprint))) {
@@ -933,6 +937,40 @@ async function verifyPrimary(issueKey, raw, d, fenceRes, headRes) {
   return { ecn, droppedChangeIds, integrityErrors, storageErrors, needsUpgrade, legacyFingerprint, digest };
 }
 
+function verifiedPublicationToken(record, head) {
+  if (head?.requiresConfirmation === true && !record.needsUpgrade && !record.integrityErrors.length &&
+      !record.storageErrors.length && !record.droppedChangeIds.length) return record.ecn.writeToken;
+}
+
+async function retirePreviousProofs(issueKey, previousToken, digest, lock, d) {
+  // Recheck the complete publication after confirmation, including the actual primary.
+  const replacementVerified = async () => {
+    const [primary, [fence, head]] = await Promise.all([
+      d.propertyGet(issueKey, ECN_PROPERTY_KEY), readCommitMetadata(issueKey, d),
+    ]);
+    if (primary.status !== 'found' || primary.value?.writeToken !== lock.owner) return false;
+    const saved = await verifyPrimary(issueKey, primary.value, d, fence, head);
+    return saved.digest === digest && verifiedPublicationToken(saved, head.value) === lock.owner &&
+      (await verifyLease(d, ecnLockKey(issueKey), lock)).ok;
+  };
+
+  // Bound the whole best-effort operation. A late verification cannot start deletes.
+  let timer;
+  const timeout = new Promise((resolve) => { timer = setTimeout(resolve, PROOF_CLEANUP_BUDGET_MS); });
+  try {
+    if (!(await Promise.race([replacementVerified(), timeout]))) return;
+    // Readers require these positive proofs for exactly one UUID. A late or partial
+    // delete can only invalidate that old snapshot. Never remove an intent or abort.
+    const deletes = [ecnCommitKey, ecnSealKey, publicationKey, confirmationKey]
+      .map(async (key) => d.kvsDelete(key(issueKey, previousToken)));
+    await Promise.race([Promise.allSettled(deletes), timeout]);
+  } catch {
+    // A failed cleanup read leaves the previous proofs in place.
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export async function loadEcn(issueKey, deps = {}) {
   const d = storageDeps(deps);
   const storageErrors = [];
@@ -1123,6 +1161,7 @@ export async function saveEcn(issueKey, ecn, deps = {}, options = {}) {
     }
     const fence = fenceRes.value;
     const head = headRes.value;
+    let previousToken;
 
     if (currentProp.status === 'missing') {
       if (expected.existed) {
@@ -1143,6 +1182,7 @@ export async function saveEcn(issueKey, ecn, deps = {}, options = {}) {
       }
     } else if (currentProp.status === 'found') {
       const current = await verifyPrimary(issueKey, currentProp.value, d, fenceRes, headRes);
+      previousToken = verifiedPublicationToken(current, head);
       if (
         ((current.integrityErrors.length || current.storageErrors.length) &&
           !(options.allowFenceRecovery && canRewritePreset(current))) ||
@@ -1288,7 +1328,7 @@ export async function saveEcn(issueKey, ecn, deps = {}, options = {}) {
      * Authoritative readback verification for:
      * - stage 'phase3': Jira property + fence + abort state
      * - stage 'marker': Phase 3 + head + commit marker + live publication intent
-     * - stage 'sealed': Phase 3 + head + commit marker + final permanent seal
+     * - stage 'sealed': Phase 3 + head + commit marker + final seal
      * Returns 'committed' | 'not-committed' | 'ambiguous'.
      */
     const verifyEffectiveCommit = async ({ stage = 'phase3' } = {}) => {
@@ -1549,6 +1589,9 @@ export async function saveEcn(issueKey, ecn, deps = {}, options = {}) {
     if (options.auditEntry) {
       const entry = { ...options.auditEntry, changeRevision: ecn.changeRevision };
       auditRes = await appendAudit(issueKey, entry, d, verifyLockOwnership);
+    }
+    if (previousToken && previousToken !== lockOwner) {
+      await retirePreviousProofs(issueKey, previousToken, pendingFence.stateDigest, lock, d);
     }
   } finally {
     if (lock?.status === 'ok' && !keepLockForPending) {
