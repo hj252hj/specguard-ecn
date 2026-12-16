@@ -3,7 +3,10 @@
 Hardware engineering-change (ECN) compliance guardrail for Jira Cloud, built on
 Atlassian Forge for Codegeist 2026 (*Apps for Specialized Industries* + *Rovo*).
 
-> **Prototype scope**: This release is a **preset-data-driven functional prototype**. It evaluates two representative component-substitution scenarios against a reference automotive ECU BOM (`DEMO_BOM`) across built-in industry compliance profiles. Custom PLM/CSV BOM ingestion and free-form component-change entry are planned roadmap items.
+> SpecGuard ECN is a **preset-data-driven functional prototype**. It uses one
+> reference automotive ECU bill of materials (`DEMO_BOM`) to evaluate two preset
+> changes, a CAN transceiver swap and an LDO second-source change.
+> It does not support PLM/CSV BOM imports or free-form component changes.
 
 ## The problem
 
@@ -27,28 +30,140 @@ about it until boards fail in manufacturing.
    data is missing, storage or record-integrity checks fail, invalid change
    entries were dropped, critical impact findings remain open, or profile
    compliance items (`automotive`, `medical`, `consumer`) are blocking.
-3. **Self-declared (attested), revision-bound sign-offs** — manual compliance
-   sign-offs verify the invoking user's Jira issue permissions
-   (`/rest/api/3/mypermissions`: `EDIT_ISSUES` plus a release-authority
-   permission such as `TRANSITION_ISSUES` / `RESOLVE_ISSUES`), record the
-   approver's self-declared discipline role (e.g. EMC / RF Regulatory Engineer
-   for `FCC / CE` and `CISPR 25`; Functional Safety Engineer for `ISO 26262
-   ASIL`) alongside the Jira `accountId` in the audit trail, bind to the
-   current change-revision fingerprint, and automatically invalidate if the
-   engineering change is modified. Roles are **attested, not
-   organization-verified**: SpecGuard cannot confirm a user's actual job title
-   from Jira, so teams must enforce real discipline assignments through their
-   own Jira permission schemes and review process.
+3. **Revision-bound sign-offs** — the reviewer selects a self-declared discipline role
+   for the checklist item. SpecGuard verifies Jira permissions only. The reviewer
+   needs `EDIT_ISSUES` plus one of `TRANSITION_ISSUES`, `RESOLVE_ISSUES` or
+   `ADMINISTER_PROJECTS`. Selecting Chief Compliance Officer / Project Admin
+   requires `ADMINISTER_PROJECTS`. The audit records the attested role, Jira
+   `accountId`, change revision and fingerprint. A new engineering revision
+   invalidates prior sign-offs. Teams remain responsible for verifying job roles.
 4. **Target-safe Rovo Co-pilot & cross-team dispatch** — read-only actions
    explicitly display both `requestedIssueKey` and `targetIssueKey`, while the
    write action (`generateDownstreamTasks`) never auto-switches target issues
    without confirmation and reports task-creation status and `issueLink` HTTP
-   status separately.
-5. **Primary issue-property storage & rolling 50-event audit log** —
+   status separately. Demo seeding and task creation both require the caller's
+   `CREATE_ISSUES` permission in the target project. Task dispatch also requires
+   `EDIT_ISSUES` on the resolved source issue. SpecGuard lists projects, creates
+   issues and requests links using the caller's Jira identity.
+
+   Repeating a dispatch reuses recorded tasks for the same ECN revision and
+   change fingerprint, even when linking failed. Each revision stores its
+   authoritative reservation in its own Jira property (`specguard-downstream-r<rev>`),
+   so a delayed completion from an earlier revision cannot overwrite a newer
+   revision's reservation. Only domains without a task need creation. SpecGuard
+   blocks retries for that revision if Jira cannot confirm creation, the result
+   cannot be saved, or the recorded fingerprint conflicts with the current change.
+   Dispatch rechecks the assessed version, full commit proof and reservation,
+   then reads the dispatch owner and checks the lease immediately before each
+   create or link, including retries. Jira can still finish an in-flight request
+   after lease expiry. Check existing tasks before retrying an uncertain dispatch.
+   For older dispatches, SpecGuard preserves task keys still in the audit
+   history and skips the set because those entries lack individual domains.
+5. **Primary issue-property storage, lease-bound commit seal & rolling 50-event audit log** —
    authoritative ECN state lives in Jira issue properties (`specguard-ecn`,
-   32 KB budget) with Forge KVS as a best-effort secondary cache; the panel's
-   audit trail (`specguard-audit`) is a best-effort rolling operational log
-   retaining the most recent 50 events per issue.
+   32 KB budget), using canonicalized JSON key ordering for both the
+   engineering-change fingerprint and the full-record SHA-256 digest. For new
+   writes, the Jira fence (`specguard-fence`), the current commit head
+   (`ecn-commit:head:<issueKey>`), the per-write commit marker
+   (`ecn-commit:<issueKey>:<writeToken>`), and the lease-bound final seal
+   (`ecn-commit:seal:<issueKey>:<writeToken>`) must all agree on the version and
+   full-record SHA-256 digest, including profile and sign-offs. The seal must
+   identify the owner and have finite, ordered timestamps. It cannot authorize
+   a read on its own.
+
+   **Publication and recovery.** Each attempt stores a non-expiring intent
+   (`ecn-commit:intent:<issueKey>:<writeToken>`). After exact readback of the
+   sealed state, the writer checks ownership, removes only its own intent,
+   confirms absence and checks ownership again. It then inserts a receipt
+   (`ecn-commit:publication:<issueKey>:<writeToken>`) bound to the seal digest.
+   Its KVS creation time must precede both the three-second publication
+   cutoff and the safe lease deadline. A missing receipt on readback triggers
+   an insert-only abort on that key. If still missing, the writer waits out
+   the cutoff plus the five-second clock margin and reads again.
+
+   For new writes the seal identifies the permanent lease slot. After receipt
+   storage the writer rechecks ownership before inserting a confirmation
+   (`ecn-commit:confirmation:<issueKey>:<writeToken>`) bound to the receipt
+   digest. It checks ownership again before audit and mirror processing.
+   Readers require an absent intent, matching slot owner and deadline, and a
+   confirmation stored at or after the receipt and before the safe deadline.
+   This keeps a receipt from authorizing release during the ownership check.
+   Existing valid receipts from before slot-based locking remain readable.
+
+   A definitive rejection after the write starts requires an insert-only
+   exclusion for that attempt in KVS. The shared Jira abort list, fence and
+   primary invalidation are supplementary and can be overwritten. An
+   unresolved exclusion or unconfirmed intent removal returns `pending: true`
+   (`pending-reconciliation`). Pending records stay **BLOCKED** with **Risk N/A**
+   and cannot dispatch tasks after lock expiry. Reload and verify the issue
+   first. If publication remains incomplete, an authorized user can apply
+   a clean preset under a new lock. This creates a new revision and token,
+   resets the BOM and profile and clears approvals. Old intents are never
+   finalized by a successor. For pending seeds the console lists the issue
+   keys separately. Verify those issues before retrying to avoid duplicates.
+
+   **Edit and dispatch leases.** Each issue has separate numbered KVS slots
+   (`ecn-lock:<issueKey>:s<N>` and `dispatch:<issueKey>:s<N>`). A conditional
+   insert claims the next slot. An insert at `released:<lockBase>:<owner>`
+   retires only that owner. There is no lock deletion or slot reuse. Successful
+   release allows immediate reads, edits and dispatches. An active edit blocks
+   release decisions and dispatch. Active dispatch blocks edits and competing
+   dispatches. After an interruption or failed release, both readers and writers
+   honor the same logical expiry (60 seconds for edits, 120 for dispatch).
+   Old fixed keys are respected until their server `EXPIRE_TIME`.
+
+   **KVS retention per issue.** Each edit or dispatch attempt that claims a
+   slot adds **one permanent key with no TTL**, even if the operation fails or reuses
+   existing tasks. Contenders that never claim a slot add none. Readers use
+   logarithmic point reads to find the first gap and recheck for a successor
+   after release or expiry. Removing a slot could hide a live successor.
+   The current seal also needs its slot as ownership evidence.
+
+   Each new release marker has a **10-minute TTL** from insertion. This exceeds
+   both leases and the clock margin. Release takes effect immediately, and the
+   owner UUID is never reused. [Forge can still return expired keys for up to
+   48 hours](https://developer.atlassian.com/platform/forge/storage-reference/kvs-api/#time-to-live-ttl).
+   Markers written without a TTL by older builds remain indefinitely.
+
+   A clean sequence of ECN saves keeps **four current proof keys** per issue
+   (marker, seal, receipt and confirmation) plus one head and up to two mirrors.
+   After verifying both the previous and replacement commits under the edit
+   lock, the writer tries to delete only the previous token's four proofs.
+   Both commits must use slot-bound confirmation. The writer waits up to one
+   second for cleanup, including a final readback. Deletes already sent can
+   finish later. A missed or partial cleanup can leave
+   up to four extra keys per superseded commit indefinitely. There is no
+   historical sweep. Earlier formats and interrupted attempts can also leave
+   proof keys, up to one unresolved intent and one abort entry per token. These
+   records have no TTL. Cleanup never deletes intents or abort exclusions.
+
+   **Platform limits.** The issue lock covers the audit append.
+   The panel retains the latest 50 events and displays save warnings
+   alongside the refreshed assessment. Jira and KVS have no common atomic
+   commit. The protocol assumes clocks within the five-second margin,
+   [strict KVS point reads](https://developer.atlassian.com/platform/forge/storage-reference/kvs/#data-consistency)
+   and [insert-only keys and server creation timestamps](https://developer.atlassian.com/platform/forge/storage-reference/kvs-api/).
+   If the publication decision cannot be verified, the response reports
+   `verification-unavailable`. Reload after storage recovers to determine
+   the outcome before retrying.
+
+   **Legacy records (fail-closed until upgraded)**: original Jira records without
+   version metadata, pre-digest/pre-seal commits, earlier seals without the
+   publication protocol, and pre-canonicalization
+   fingerprints are **blocked**, report **no trusted risk score (`Risk N/A` /
+   `scoreAvailable: false`)**, and **cannot dispatch downstream tasks** until an
+   authorized edit upgrades them under lock. Reads leave legacy records untouched.
+   An authorized upgrade preserves the existing profile and rolling audit history,
+   migrates to canonical fingerprints and current proof, and requires fresh
+   sign-offs before release. Reordered pre-seal attributes can migrate when
+   the fence, head and marker verify the same canonical full-record digest
+   and original fingerprint. For original records without a digest, reordered
+   attributes can migrate if the complete BOM and change list match a built-in
+   preset under canonical JSON and the stored fingerprint matches that preset's
+   original serialization. This includes the empty change list only at
+   revision zero, for issues that saved just a profile. Applying a clean
+   preset to recover an eligible unverified snapshot restores the reference
+   BOM and automotive profile and clears active sign-offs.
 
 All deterministic analysis runs on Atlassian (`Runs on Atlassian`, zero
 external data egress, zero Forge LLM calls). See [PRIVACY.md](./PRIVACY.md)
@@ -74,7 +189,7 @@ for full data-handling details.
 3. **Seed preset demo issues**: Open **Apps → SpecGuard ECN Console**, select
    your target project (defaults to `ECU` or your site's company-managed
    project), and click **Seed Automotive ECU Demo Data** to create two
-   pre-loaded ECN issues.
+   pre-loaded ECN issues. You can open them and make changes immediately.
 4. **Verify hard blocking on the CAN transceiver swap (`Risk 100/100`)**: Open
    the seeded CAN swap issue and expand the **SpecGuard ECN** panel. The gate
    reads **`BLOCKED`** (`Risk 100/100`, 4 critical findings). Attempt the
@@ -90,10 +205,11 @@ for full data-handling details.
      signing off manual items) because the baseline ECU BOM contains an
      unqualified NRND EEPROM (`CAT24C256WI-GT3` fails AEC-Q100 and automotive
      temperature grade).
-   - Switch **Industry profile** to **Consumer / IoT**, select **Approver role:
-     EMC / RF Regulatory Engineer**, and click **Confirm sign-off** on **FCC /
-     CE**. All three surfaces transition to **`READY`** and the workflow
-     transition succeeds.
+   - Switch **Industry profile** to **Consumer / IoT**, select **EMC / RF
+     Regulatory Engineer** under **Your discipline (self-declared)**, and click
+     **Confirm sign-off** on **FCC / CE**. Verify **`READY`** and try the
+     workflow transition immediately. Revoking the sign-off blocks release
+     again. Confirm it again to restore **`READY`**.
    - Click **Apply preset: LDO second-source** again to simulate a new change
      revision: notice `Change rev #2` invalidates prior sign-offs and returns
      the gate to **`BLOCKED`**.
@@ -106,7 +222,7 @@ for full data-handling details.
 ## Development
 
 ```bash
-npm test            # builds TypeScript engine (dist/) + runs engine & backend tests (48 tests)
+npm test            # builds TypeScript engine (dist/) + runs engine & backend tests
 npm run lint:forge  # forge lint validation
 npm run deploy      # build + deploy to development
 npm run deploy:prod # build + deploy to production

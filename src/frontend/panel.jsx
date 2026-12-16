@@ -66,6 +66,30 @@ function formatAuditEntry(entry) {
   return parts.join(' · ');
 }
 
+function invalidateDisplayedTrust(prev, reason) {
+  if (!prev) return prev;
+  const detail = reason || 'Last action failed or returned an unresolved outcome; refreshing authoritative state (fail-closed).';
+  return {
+    ...prev,
+    ecn: prev.ecn
+      ? {
+          ...prev.ecn,
+          manualSignoffs: [],
+          confirmedManualIds: [],
+        }
+      : prev.ecn,
+    storageErrors: [...(prev.storageErrors ?? []), detail],
+    gate: {
+      ...(prev.gate ?? {}),
+      releaseReady: false,
+      blocked: true,
+      gateStatus: 'BLOCKED',
+      scoreTrusted: false,
+      blockingReasons: [detail],
+    },
+  };
+}
+
 function App() {
   const [data, setData] = useState(null);
   const [loadError, setLoadError] = useState(null);
@@ -78,12 +102,15 @@ function App() {
     try {
       const result = await invoke('getAssessment');
       if (result?.error) {
+        setData((prev) => invalidateDisplayedTrust(prev, result.error));
         setLoadError(result.error);
         return;
       }
       setData(result);
     } catch (err) {
-      setLoadError(err instanceof Error ? err.message : String(err));
+      const msg = err instanceof Error ? err.message : String(err);
+      setData((prev) => invalidateDisplayedTrust(prev, msg));
+      setLoadError(msg);
     }
   };
 
@@ -98,15 +125,28 @@ function App() {
       const result = await fn();
       if (result?.error) {
         setActionError(result.error);
+        // Immediately invalidate displayed READY/trusted state so a failed revoke or
+        // pending mutation can never leave a stale READY badge on screen, then refresh.
+        if (result.authoritative && !result.authoritative.error) {
+          setData(result.authoritative);
+        } else {
+          setData((prev) => invalidateDisplayedTrust(prev, result.error));
+        }
+        await load();
         return;
       }
+      // Successful mutations already include a fresh authoritative assessment.
+      // Keep the save warning with it until the next action or manual reload.
       setData((prev) => ({
         ...prev,
         ...result,
         storageWarning: result.storageWarning ?? null,
       }));
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : String(err));
+      const msg = err instanceof Error ? err.message : String(err);
+      setActionError(msg);
+      setData((prev) => invalidateDisplayedTrust(prev, msg));
+      await load();
     } finally {
       setBusy(false);
     }
@@ -132,6 +172,12 @@ function App() {
   if (!data) return <Text>Loading SpecGuard assessment…</Text>;
 
   const { impact, compliance, ecn } = data;
+  const expectedVersion = {
+    expectedChangeRevision: ecn.changeRevision,
+    expectedChangeFingerprint: ecn.changeFingerprint,
+    expectedStateVersion: ecn.stateVersion,
+  };
+  const applyPreset = (variant) => act(() => invoke('applyDemoChange', { variant, ...expectedVersion }));
   const storageErrors = data.storageErrors ?? [];
   const integrityErrors = data.integrityErrors ?? [];
   const droppedChangeIds = data.droppedChangeIds ?? [];
@@ -208,6 +254,9 @@ function App() {
       {actionError && (
         <SectionMessage appearance="error" title="Action blocked">
           <Text>{actionError}</Text>
+          <Button isDisabled={busy} onClick={load}>
+            Reload latest state
+          </Button>
         </SectionMessage>
       )}
 
@@ -220,6 +269,11 @@ function App() {
       {(storageErrors.length > 0 || integrityErrors.length > 0) && (
         <SectionMessage appearance="error" title="Storage or record integrity error (gate fail-closed)">
           <Text>{[...storageErrors, ...integrityErrors].join(' | ')}</Text>
+          {!actionError && (
+            <Button isDisabled={busy} onClick={load}>
+              Reload latest state
+            </Button>
+          )}
         </SectionMessage>
       )}
 
@@ -250,20 +304,28 @@ function App() {
             { label: 'Consumer / IoT', value: 'consumer' },
           ]}
           value={ecn.profile}
-          onChange={(v) => act(() => invoke('setProfile', { profile: v.value }))}
+          onChange={(v) =>
+            v?.value &&
+            act(() =>
+              invoke('setProfile', {
+                profile: v.value,
+                ...expectedVersion,
+              }),
+            )
+          }
         />
       </Inline>
 
       <Inline space="space.100">
         <Button
           isDisabled={busy}
-          onClick={() => act(() => invoke('applyDemoChange', { variant: 'can' }))}
+          onClick={() => applyPreset('can')}
         >
           Apply preset: CAN transceiver swap
         </Button>
         <Button
           isDisabled={busy}
-          onClick={() => act(() => invoke('applyDemoChange', { variant: 'ldo' }))}
+          onClick={() => applyPreset('ldo')}
         >
           Apply preset: LDO second-source
         </Button>
@@ -356,6 +418,7 @@ function App() {
                       invoke('confirmManualItem', {
                         ruleId: item.ruleId,
                         approverRole,
+                        ...expectedVersion,
                       }),
                     )
                   }
@@ -371,6 +434,7 @@ function App() {
                       invoke('confirmManualItem', {
                         ruleId: item.ruleId,
                         revoke: true,
+                        ...expectedVersion,
                       }),
                     )
                   }
@@ -394,7 +458,8 @@ function App() {
 
       <Heading size="small">Audit trail</Heading>
       <Text>
-        {`Best-effort rolling operational log (retains latest ${data.auditCap ?? 50} events on this issue property).`}
+        {`This best-effort audit log retains the latest ${data.auditCap ?? 50} events on this issue. `}
+        See the SpecGuard ECN Console for separate lock and commit proof retention.
       </Text>
       {(data.audit ?? []).length === 0 && <Text>No audit entries yet.</Text>}
       {(data.audit ?? []).map((entry, i) => (
