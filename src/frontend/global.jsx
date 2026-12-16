@@ -57,6 +57,7 @@ function App() {
 
   const created = seedResult?.created ?? [];
   const failures = seedResult?.failures ?? [];
+  const pending = seedResult?.pending ?? [];
   const warnings = seedResult?.warnings ?? [];
   const projectOptions =
     projects.length > 0
@@ -70,15 +71,14 @@ function App() {
     <Stack space="space.200">
       <Heading size="large">SpecGuard ECN Console</Heading>
       <Text>
-        SpecGuard ECN is a preset-data-driven functional prototype for hardware engineering-change
-        (ECN) governance in Jira: it evaluates preset component substitutions against a reference
-        automotive ECU BOM, checks post-change compliance across Automotive (AEC-Q100 / ISO 26262),
-        Medical (IEC 60601) and Consumer / IoT (RoHS / REACH / FCC-CE) profiles, enforces a
-        fail-closed workflow release gate, and dispatches linked sync tasks to impacted engineering
-        teams. All deterministic analysis runs on Atlassian with zero external data egress.
+        SpecGuard ECN is a preset-data-driven functional prototype for Jira. It uses one reference
+        automotive ECU BOM to evaluate two preset changes, a CAN transceiver swap and an LDO
+        second-source change. It does not support PLM/CSV BOM imports or free-form component changes.
+        You can compare Automotive, Medical and Consumer / IoT checks, test a workflow release gate
+        and create Jira tasks for impacted teams.
       </Text>
 
-      <SectionMessage appearance="information" title="Evaluating SpecGuard? Start here (2-minute judge path)">
+      <SectionMessage appearance="information" title="Evaluating SpecGuard? Start here">
         <Text>
           1. Use a company-managed Jira project (e.g. key ECU) if you want to test hard workflow
           transition blocking. Before testing transitions, open Project settings → Workflows → Edit,
@@ -89,7 +89,7 @@ function App() {
         </Text>
         <Text>
           2. Select your target project below and click Seed Automotive ECU Demo Data to create two
-          pre-loaded ECN issues.
+          pre-loaded ECN issues. Open either issue to check its score and try the next step immediately.
         </Text>
         <Text>
           3. Open the CAN transceiver swap issue: BLOCKED at Risk 100/100 across every profile (4
@@ -128,14 +128,22 @@ function App() {
         <SectionMessage appearance="error" title="Seeding failed">
           <Text>{seedError}</Text>
           <Text>
-            No demo issues were created. Ensure the selected project exists (preferably a
+            Check the project for existing issues before retrying. Ensure the selected project exists (preferably a
             company-managed project) and that your account has permission to create issues in it.
           </Text>
         </SectionMessage>
       )}
 
+      {pending.length > 0 && (
+        <SectionMessage appearance="warning" title="Issues created, verify ECN status first">
+          {pending.map((item) => (
+            <Text key={item.issueKey}>{`${item.issueKey} (${item.status}) - ${item.message}`}</Text>
+          ))}
+        </SectionMessage>
+      )}
+
       {seedResult && warnings.length > 0 && (
-        <SectionMessage appearance="warning" title="Seeded with secondary cache warnings">
+        <SectionMessage appearance="warning" title="Seeded with storage warnings">
           {warnings.map((w, i) => (
             <Text key={i}>{w}</Text>
           ))}
@@ -150,14 +158,15 @@ function App() {
           {failures.map((f, i) => (
             <Text key={i}>{`${f.summary} — ${f.error}`}</Text>
           ))}
-          <Text>
-            Create or select an accessible project (e.g. a company-managed project with key ECU) and
-            verify create-issue permission, then seed again.
-          </Text>
+          {pending.length === 0 && failures.every((f) => !f.issueKey) && (
+            <Text>
+              Select an accessible project and verify create-issue permission before retrying.
+            </Text>
+          )}
         </SectionMessage>
       )}
 
-      {seedResult && created.length > 0 && failures.length === 0 && (
+      {seedResult && created.length > 0 && failures.length === 0 && pending.length === 0 && (
         <SectionMessage appearance="success" title="Demo data seeded">
           <Text>
             {`Open ${created.join(' or ')} and expand the SpecGuard ECN panel to inspect the pre-loaded blast radius and release gate.`}
@@ -204,12 +213,13 @@ function App() {
           one unified fail-closed gate function.
         </Text>
         <Text>
-          4. Authorized reviewers select their discipline role to sign off manual checklist items
-          bound to the current change fingerprint.
+          4. Reviewers select a self-declared discipline role. SpecGuard verifies only their Jira
+          permissions and records the attested role, account, revision and fingerprint at sign-off.
         </Text>
         <Text>
-          5. Use SpecGuard ECN Co-pilot in Rovo Chat for read-only analysis or confirm the target
-          issue key to create and link downstream sync tasks.
+          5. Confirm the source issue in Rovo to create and link sync tasks. You need Edit Issues
+          on that issue and Create Issues in its project. Repeating the request reuses tasks
+          already recorded for that revision.
         </Text>
       </Box>
 
